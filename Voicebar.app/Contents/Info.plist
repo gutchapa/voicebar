@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Voicebar</string>
+<key>CFBundleIdentifier</key><string>ai.voicebar.app</string>
+<key>CFBundleName</key><string>Voicebar</string>
+<key>CFBundleDisplayName</key><string>Voicebar</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Voicebar transcribes your speech on this Mac. Audio never leaves this Mac.</string>
+<key>LSEnvironment</key>
+<dict>
+  <key>PYTHONHOME</key><string>/opt/homebrew/Cellar/python@3.12/3.12.15_1/Frameworks/Python.framework/Versions/3.12</string>
+  <key>PYTHONPATH</key><string>/Users/gutchapa/projects/voicebar:/Users/gutchapa/projects/voicebar/.venv/lib/python3.12/site-packages:/Users/gutchapa/projects/voicebar/app_support</string>
+  <key>VOICEBAR_AUTORUN</key><string>1</string>
+  <key>PYTHONUNBUFFERED</key><string>1</string>
+</dict>
+</dict></plist>

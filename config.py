@@ -1,0 +1,53 @@
+import os
+from pathlib import Path
+
+# Keep huggingface_hub from contacting huggingface.co (metadata checks, telemetry).
+# Must be set before mlx_whisper / huggingface_hub are imported.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+from pynput import keyboard
+
+HOME = Path.home() / "projects" / "voicebar"
+HOTKEY = keyboard.Key.alt_r                       # hold Right Option to talk
+LANGUAGE = "en"                                   # set None to auto-detect
+INITIAL_PROMPT = "Grok, Grok Bot, Voicebar, Gutchapa, Basil AI, Bodhana, Learning Tree, MLX, Whisper, Cursor"
+SEND_WORD = "send it"                                # say at end to press Enter; set None to disable
+AUTO_STOP_SILENCE_S = 1.5                         # seconds of silence after speech before auto-stopping
+SPEECH_RMS = 0.008                                # mic RMS level treated as active speech (lower = more sensitive)
+
+STT_REPO = "mlx-community/whisper-large-v3-turbo"
+
+
+def _resolve_stt_model(repo: str = STT_REPO) -> str:
+    """Prefer the locally cached snapshot directory so nothing touches the network."""
+    local = HOME / "models" / repo.split("/")[-1]
+    if (local / "config.json").is_file():
+        return str(local)
+    hub = Path(os.environ.get("HF_HUB_CACHE")
+               or Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub")
+    repo_dir = hub / ("models--" + repo.replace("/", "--"))
+    snaps = repo_dir / "snapshots"
+    candidates = []
+    ref = repo_dir / "refs" / "main"
+    try:
+        if ref.is_file():
+            candidates.append(snaps / ref.read_text().strip())
+    except OSError:
+        pass
+    if snaps.is_dir():
+        candidates += sorted((p for p in snaps.iterdir() if p.is_dir()),
+                             key=lambda p: p.stat().st_mtime, reverse=True)
+    for c in candidates:
+        if (c / "config.json").is_file() and (any(c.glob("*.safetensors")) or (c / "weights.npz").is_file()):
+            return str(c)
+    return repo
+
+
+STT_MODEL = _resolve_stt_model()
+
+LLM_GGUF = HOME / "models" / "Qwen3.5-0.8B-Q4_K_M.gguf"
+LLM_PORT = 8093
+LLM_IDLE_UNLOAD_S = 300                           # free the model after 5 idle minutes
+
+VOICE = None                                      # e.g. "Samantha"; None = system voice
