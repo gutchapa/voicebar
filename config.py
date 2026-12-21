@@ -14,7 +14,11 @@ LANGUAGE = "en"                                   # set None to auto-detect
 INITIAL_PROMPT = "Grok, Grok Bot, Voicebar, Gutchapa, Basil AI, Bodhana, Learning Tree, MLX, Whisper, Cursor"
 SEND_WORD = "send it"                                # say at end to press Enter; set None to disable
 AUTO_STOP_SILENCE_S = 1.5                         # seconds of silence after speech before auto-stopping
-SPEECH_RMS = 0.008                                # mic RMS level treated as active speech (lower = more sensitive)
+SPEECH_RMS = 0.015                                # mic RMS level treated as active speech (lower = more sensitive)
+SPEECH_START_S = 0.25                             # audio above SPEECH_RMS needed (within ~0.4 s) before speech counts as started
+PREROLL_S = 0.5                                   # Hands-free idle: keep only this much recent audio before speech starts
+NOISE_FLOOR_RMS = 0.003                           # clips quieter than this (RMS) are not boosted before Whisper
+DEBUG_LOG = True                                  # testing log of speech, responses and actions in voicebar.log; set to False after testing
 
 STT_REPO = "mlx-community/whisper-large-v3-turbo"
 

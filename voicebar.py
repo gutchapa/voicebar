@@ -12,6 +12,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import fcntl
+import traceback
 import re
 import subprocess
 import threading
@@ -27,7 +28,8 @@ from AppKit import (NSApp, NSApplication, NSApplicationActivateIgnoringOtherApps
                     NSFloatingWindowLevel, NSFont, NSMakeRect, NSObject, NSPanel, NSTextField,
                     NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorFullScreenAuxiliary,
                     NSWindowStyleMaskClosable, NSWindowStyleMaskTitled, NSWorkspace)
-from ApplicationServices import AXIsProcessTrusted
+from ApplicationServices import (AXIsProcessTrusted, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
+                                 AXUIElementIsAttributeSettable, AXUIElementSetMessagingTimeout)
 from Foundation import NSThread
 from pynput import keyboard
 
@@ -57,13 +59,41 @@ def clean_transcript(text: str) -> str:
     return t if any(ch.isalnum() for ch in t) else ""
 
 
+# ---- testing log ----------------------------------------------------------------
+_LOG_LOCK = threading.Lock()
+LOG_PATH = C.HOME / "voicebar.log"
+
+
+def dlog(msg: str) -> None:
+    """Append one timestamped line to voicebar.log (owner-only) when config.DEBUG_LOG is on. Never raises."""
+    if not getattr(C, "DEBUG_LOG", False):
+        return
+    try:
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{threading.current_thread().name}] {msg}\n"
+        with _LOG_LOCK:
+            fd = os.open(str(LOG_PATH), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line.encode("utf-8", "replace"))
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+
+
+def _q(text) -> str:
+    """Quote text for the log on one line."""
+    return repr(text if text is None else str(text))
+
+
 def normalize_audio(audio: np.ndarray) -> np.ndarray:
-    """Gently boost quiet/whispered speech (up to MAX_GAIN) without blowing up pure silence."""
+    """Gently boost quiet/whispered speech (up to MAX_GAIN) without blowing up pure silence or room noise."""
     if audio.size == 0:
         return audio
     a = audio - np.mean(audio, dtype=np.float32)
     peak = float(np.max(np.abs(a)))
-    if peak < 1e-4 or peak >= 0.7:
+    rms = float(np.sqrt(np.mean(np.square(a))))
+    if peak < 1e-4 or peak >= 0.7 or rms < getattr(C, "NOISE_FLOOR_RMS", 0.003):
         return a.astype(np.float32, copy=False)
     gain = min(MAX_GAIN, 0.7 / peak)
     return np.clip(a * gain, -1.0, 1.0).astype(np.float32, copy=False)
@@ -142,6 +172,102 @@ def utf16_chunks(text: str, limit: int = TYPE_CHUNK):
     if cur:
         chunks.append("".join(cur))
     return chunks
+
+
+MODIFIER_MASK = (Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskControl
+                 | Quartz.kCGEventFlagMaskAlternate)
+MODIFIER_WAIT_S = 0.5
+
+
+def held_modifiers() -> list[str]:
+    """Physical Command / Control / Option keys currently held down."""
+    try:
+        flags = Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateHIDSystemState)
+    except Exception:
+        return []
+    names = []
+    if flags & Quartz.kCGEventFlagMaskCommand:
+        names.append("Command")
+    if flags & Quartz.kCGEventFlagMaskControl:
+        names.append("Control")
+    if flags & Quartz.kCGEventFlagMaskAlternate:
+        names.append("Option")
+    return names
+
+
+def wait_modifiers_released(timeout: float = MODIFIER_WAIT_S) -> list[str]:
+    """Wait up to timeout for Command/Control/Option to be released. Returns the modifiers still held."""
+    held = held_modifiers()
+    if held:
+        dlog(f"modifier guard: {held} held; waiting up to {timeout}s")
+    deadline = time.monotonic() + timeout
+    while held and time.monotonic() < deadline:
+        time.sleep(0.02)
+        held = held_modifiers()
+    return held
+
+
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
+TEXT_SUBROLES = {"AXSearchField", "AXSecureTextField"}
+NON_TEXT_ROLES = {"AXWindow", "AXScrollArea", "AXButton", "AXLink", "AXToolbar", "AXMenuBar", "AXMenuItem",
+                  "AXMenuBarItem", "AXMenu", "AXTabGroup", "AXStaticText", "AXImage", "AXCheckBox",
+                  "AXRadioButton", "AXSlider", "AXPopUpButton", "AXList", "AXOutline", "AXTable", "AXRow",
+                  "AXCell", "AXApplication", "AXSheet", "AXDrawer", "AXSplitGroup", "AXDisclosureTriangle"}
+
+
+def _ax_attr(el, name):
+    try:
+        err, val = AXUIElementCopyAttributeValue(el, name, None)
+        return val if err == 0 else None
+    except Exception:
+        return None
+
+
+def focused_element_info(pid: int) -> dict:
+    """Role / subrole / editable state of the focused UI element of app pid. Never raises."""
+    info = {"role": None, "subrole": None, "editable": None, "value_settable": None, "error": None}
+    try:
+        app = AXUIElementCreateApplication(int(pid))
+        try:
+            AXUIElementSetMessagingTimeout(app, 1.0)
+        except Exception:
+            pass
+        err, el = AXUIElementCopyAttributeValue(app, "AXFocusedUIElement", None)
+        if err != 0 or el is None:
+            info["error"] = f"AXFocusedUIElement error {err}"
+            return info
+        r = _ax_attr(el, "AXRole")
+        sr = _ax_attr(el, "AXSubrole")
+        info["role"] = str(r) if r is not None else None
+        info["subrole"] = str(sr) if sr is not None else None
+        ed = _ax_attr(el, "AXEditable")
+        if ed is not None:
+            info["editable"] = bool(ed)
+        try:
+            err, settable = AXUIElementIsAttributeSettable(el, "AXValue", None)
+            if err == 0:
+                info["value_settable"] = bool(settable)
+        except Exception:
+            pass
+    except Exception as e:
+        info["error"] = repr(e)
+    return info
+
+
+def focus_allows_typing(info: dict) -> bool:
+    """False only when Accessibility clearly reports a non-text element. Unknown -> allow."""
+    role, subrole = info.get("role"), info.get("subrole")
+    if role is None:
+        return True
+    if info.get("editable") is True or role in TEXT_ROLES or subrole in TEXT_SUBROLES:
+        return True
+    if role in NON_TEXT_ROLES:
+        return False
+    if role in ("AXWebArea", "AXGroup"):
+        # Editable web text reports AXEditable/settable AXValue; a plain page body does not.
+        # If Accessibility can't tell, allow typing rather than silently dropping dictation.
+        return info.get("value_settable") is not False
+    return True
 
 
 def type_text(text: str) -> None:
@@ -223,10 +349,16 @@ class Voicebar(rumps.App):
         self.status, self.heard, self.did = "Loading speech model…", "", ""
         self.panel, self.prev_app, self.target_app = None, None, None
         self.level = 0.0
+        self._speech_accum_s = 0.0               # recent audio above SPEECH_RMS (sustained-speech detector)
+        self._speech_window_s = 0.0
+        self._speech_recent = []                 # (frame seconds, loud?) within the last ~0.4 s
+        self._stop_reason = ""
         try:
             self.mic_name = sd.query_devices(kind="input")["name"]
         except Exception:
             self.mic_name = "no input device"
+        dlog(f"=== Voicebar started pid={os.getpid()} debug_log={getattr(C, 'DEBUG_LOG', False)} "
+             f"speech_rms={getattr(C, 'SPEECH_RMS', None)} send_word={getattr(C, 'SEND_WORD', None)!r}")
         threading.Thread(target=self._load_stt, daemon=True).start()
         keyboard.Listener(on_press=self._key_down, on_release=self._key_up).start()
         self.ticker = rumps.Timer(self._tick, 0.15)
@@ -234,6 +366,7 @@ class Voicebar(rumps.App):
 
     def restart(self):
         """Quit this copy, then open a fresh one from the menu bar."""
+        dlog("restart requested from menu")
         pid = os.getpid()
         # Relaunch Voicebar.app itself so macOS keeps attributing Microphone,
         # Accessibility and Input Monitoring to Voicebar (not Python.app).
@@ -308,8 +441,13 @@ class Voicebar(rumps.App):
         now = time.monotonic()
         if (self.stream is not None and not self.hotkey_held and self.heard_speech
                 and now - self.last_speech_t >= getattr(C, "AUTO_STOP_SILENCE_S", 1.5)):
+            self._stop_reason = f"auto-stop after {now - self.last_speech_t:.2f}s silence"
             self.stop()
+        elif (self.stream is not None and self.hands_free and not self.heard_speech
+              and now - self.rec_started > MAX_RECORD_SECONDS):
+            pass                                # idle Hands-free: keep listening, the pre-roll buffer stays small
         elif self.stream is not None and now - self.rec_started > MAX_RECORD_SECONDS:
+            self._stop_reason = f"{MAX_RECORD_SECONDS}s limit"
             with self.state_lock:
                 self.capped = True
             self.stop()
@@ -339,10 +477,12 @@ class Voicebar(rumps.App):
             mlx_whisper.transcribe(np.zeros(RATE, dtype=np.float32), path_or_hf_repo=C.STT_MODEL)
             self.stt = mlx_whisper
             self.status = "Ready. Hold Right Option (or Space) and speak."
+            dlog("speech model loaded; ready")
         except Exception as e:
             self.stt = None
             self.status = "Speech model failed to load. Restart Voicebar."
             self.did = repr(e)[:120]
+            dlog("speech model failed to load: " + traceback.format_exc())
 
     def _transcribe_raw(self, audio):
         kw = {"path_or_hf_repo": C.STT_MODEL, "language": C.LANGUAGE, "condition_on_previous_text": False}
@@ -360,16 +500,40 @@ class Voicebar(rumps.App):
         return np.concatenate(frames).flatten() if frames else np.zeros(0, np.float32)
 
     def _on_audio(self, data, *_):
-        with self.frames_lock:
-            self.frames.append(data.copy())
+        chunk = data.copy()
         try:
             self.level = float(np.sqrt(np.mean(np.square(data))))
         except Exception:
-            return
-        # Mark speech so the silence auto-stop in _tick can end the clip.
-        if self.level >= getattr(C, "SPEECH_RMS", 0.008):
-            self.heard_speech = True
-            self.last_speech_t = time.monotonic()
+            self.level = 0.0
+        dur = data.shape[0] / RATE
+        now = time.monotonic()
+        thr = getattr(C, "SPEECH_RMS", 0.015)
+        # Sustained-speech detection: a single loud frame (click, knock) must not count as speech.
+        if not self.heard_speech:
+            # Sliding window: seconds of loud audio among the last ~0.4 s of frames.
+            self._speech_recent.append((dur, self.level >= thr))
+            self._speech_window_s += dur
+            while self._speech_recent and self._speech_window_s - self._speech_recent[0][0] >= 0.4:
+                d, loud = self._speech_recent.pop(0)
+                self._speech_window_s -= d
+            self._speech_accum_s = sum(d for d, loud in self._speech_recent if loud)
+            if self._speech_accum_s >= getattr(C, "SPEECH_START_S", 0.25):
+                self.heard_speech = True
+                self.last_speech_t = now
+                if self.hands_free:
+                    # Don't count the idle wait towards MAX_RECORD_SECONDS.
+                    self.rec_started = now - self._speech_accum_s
+                dlog(f"speech started (level={self.level:.4f}, hands_free={self.hands_free})")
+        elif self.level >= thr:
+            self.last_speech_t = now
+        with self.frames_lock:
+            self.frames.append(chunk)
+            if self.hands_free and not self.heard_speech:
+                # Idle pre-roll ring buffer: keep only the last PREROLL_S seconds.
+                keep = int(RATE * getattr(C, "PREROLL_S", 0.5))
+                total = sum(f.shape[0] for f in self.frames)
+                while len(self.frames) > 1 and total - self.frames[0].shape[0] >= keep:
+                    total -= self.frames.pop(0).shape[0]
 
     def toggle(self):
         if self.hands_free:
@@ -384,6 +548,7 @@ class Voicebar(rumps.App):
 
     def stop_quiet(self):
         """Stop recording without transcribing (used when turning off idle Hands-free)."""
+        dlog("stop_quiet(): discarding idle Hands-free clip (no speech)")
         with self.state_lock:
             if self.stream is None:
                 return
@@ -396,6 +561,7 @@ class Voicebar(rumps.App):
 
     def toggle_hands_free(self):
         self.hands_free = not self.hands_free
+        dlog(f"Hands-free {'on' if self.hands_free else 'off'}")
         if self.hands_free:
             with self.state_lock:
                 self.capped = False
@@ -430,6 +596,10 @@ class Voicebar(rumps.App):
                 self.level = 0.0
                 self.heard_speech = False
                 self.last_speech_t = 0.0
+                self._speech_accum_s = 0.0
+                self._speech_window_s = 0.0
+                self._speech_recent = []
+                self._stop_reason = ""
                 stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
                                         callback=self._on_audio)
                 stream.start()
@@ -443,6 +613,9 @@ class Voicebar(rumps.App):
                    else ("Listening… release to type" if self.hotkey_held
                          else "Listening… pause to auto-stop"))
             self.status, self.heard, self.did = msg, "", ""
+            t = self.target_app
+            dlog(f"start(): recording (hands_free={self.hands_free}, hotkey_held={self.hotkey_held}) "
+                 f"target_app={t.localizedName() if t else None} pid={t.processIdentifier() if t else None}")
             threading.Thread(target=self._live, daemon=True).start()
 
     def _live(self):
@@ -451,6 +624,8 @@ class Voicebar(rumps.App):
             time.sleep(0.8)
             if self.stream is None:
                 break
+            if self.hands_free and not self.heard_speech:
+                continue                        # idle Hands-free: don't run Whisper on room noise
             a = self._audio()
             if len(a) - done >= RATE * 0.5 and self.level >= SILENCE_RMS:
                 # Never queue behind (or hold up) the final transcription in _handle.
@@ -475,6 +650,10 @@ class Voicebar(rumps.App):
             stream = self.stream
             self.busy = True            # closed before self.stream = None: no overlapping start
             self.stream = None
+        a = self._audio()
+        peak = float(np.max(np.abs(a))) if len(a) else 0.0
+        dlog(f"stop(): {self._stop_reason or 'stop requested'}; clip={len(a) / RATE:.2f}s peak={peak:.4f} "
+             f"heard_speech={self.heard_speech} hands_free={self.hands_free}")
         threading.Thread(target=self._finish_and_handle, args=(stream,), daemon=True).start()
 
     def _finish_and_handle(self, stream):
@@ -497,6 +676,7 @@ class Voicebar(rumps.App):
             self.hotkey_held = False
             with self.state_lock:
                 self.capped = False
+            self._stop_reason = "Right Option released"
             self.stop()
 
     # ---- dictate into the focused field -----------------------------------------
@@ -507,74 +687,117 @@ class Voicebar(rumps.App):
 
     def _handle(self, audio):
         try:
-            if len(audio) < RATE * 0.25:
-                self.status = "Didn't catch anything. Hold Right Option and speak."
-                return
-            rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
-            if rms < SILENCE_RMS:
-                self.status = "No microphone audio — check input device/mute."
-                self.did = f"Mic: {self.mic_name} is delivering silence."
-                return
-            self.status = "Transcribing…"
-            text = clean_transcript(self._transcribe(audio))
-            self.heard = text
-            if not text:
-                self.status = "Didn't catch anything. Hold Right Option and speak."
-                return
-            target = self.target_app
-            if self.hands_free:
-                # In Hands-free, start() runs when the mode is switched on (often while
-                # Voicebar itself is in front) or right after the previous utterance, so
-                # target_app can be stale by the time the user clicks into the app they
-                # want. Type into whichever non-Voicebar app is frontmost now.
-                front = frontmost_app()
-                if front is not None and front.processIdentifier() != os.getpid() and not front.isTerminated():
-                    target = front
-                else:
-                    # Voicebar itself is in front: use the last other app that was frontmost.
-                    for cand in (self.prev_app, self.target_app):
-                        if cand is not None and cand.processIdentifier() != os.getpid() and not cand.isTerminated():
-                            target = cand
-                            break
-            if target is None or target.isTerminated():
-                front = frontmost_app()
-                if front and front.processIdentifier() != os.getpid():
-                    target = front
-            if target is None or target.processIdentifier() == os.getpid():
-                self.status = "Click a text field in another app first."
-                return
-            if not self._is_front(target):
-                on_main(lambda: target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
-                deadline = time.monotonic() + FOCUS_WAIT_S
-                while not self._is_front(target) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-            name = target.localizedName() or "the target app"
-            if not self._is_front(target):
-                # Don't type blindly: the text could land in a terminal, password field, etc.
-                self.status = f"Didn't type: {name} didn't come to the front. Click its text field and dictate again."
-                self.did = "Focus check failed, so nothing was typed."
-                return
-            body, should_send = split_send_command(text, getattr(C, "SEND_WORD", None))
-            self.status = "Typing…"
-            if body:
-                type_text(body)
-            if should_send:
-                if body:
-                    time.sleep(0.03)
-                press_enter()
-            self.heard = ""
-            if should_send:
-                self.did = f"Typed and sent into {name}" if body else f"Pressed Enter in {name}"
-            else:
-                self.did = f"Typed into {name}"
-            self.status = "Done. Hold Right Option to dictate again."
+            self._handle_inner(audio)
         except Exception as e:
             self.status = "Something went wrong."
             self.did = repr(e)[:120]
+            dlog("exception in _handle: " + traceback.format_exc())
         finally:
+            dlog(f"result: status={_q(self.status)} did={_q(self.did)}")
             self.cooldown_until = time.monotonic() + 0.4
             with self.state_lock:
                 self.busy = False
+
+    def _handle_inner(self, audio):
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+        dlog(f"handle: audio={len(audio) / RATE:.2f}s rms={rms:.4f} peak={peak:.4f} hands_free={self.hands_free}")
+        if len(audio) < RATE * 0.25:
+            self.status = "Didn't catch anything. Hold Right Option and speak."
+            dlog("skipped: clip shorter than 0.25s")
+            return
+        if rms < SILENCE_RMS:
+            self.status = "No microphone audio — check input device/mute."
+            self.did = f"Mic: {self.mic_name} is delivering silence."
+            dlog("skipped: microphone delivering silence")
+            return
+        self.status = "Transcribing…"
+        raw = self._transcribe(audio)
+        text = clean_transcript(raw)
+        dlog(f"whisper raw={_q(raw)} cleaned={_q(text)}")
+        self.heard = text
+        if not text:
+            self.status = "Didn't catch anything. Hold Right Option and speak."
+            dlog("skipped: empty transcript")
+            return
+        target = self.target_app
+        if self.hands_free:
+            # In Hands-free, start() runs when the mode is switched on (often while
+            # Voicebar itself is in front) or right after the previous utterance, so
+            # target_app can be stale by the time the user clicks into the app they
+            # want. Type into whichever non-Voicebar app is frontmost now.
+            front = frontmost_app()
+            if front is not None and front.processIdentifier() != os.getpid() and not front.isTerminated():
+                target = front
+            else:
+                # Voicebar itself is in front: use the last other app that was frontmost.
+                for cand in (self.prev_app, self.target_app):
+                    if cand is not None and cand.processIdentifier() != os.getpid() and not cand.isTerminated():
+                        target = cand
+                        break
+        if target is None or target.isTerminated():
+            front = frontmost_app()
+            if front and front.processIdentifier() != os.getpid():
+                target = front
+        if target is None or target.processIdentifier() == os.getpid():
+            self.status = "Click a text field in another app first."
+            dlog("skipped: no target app other than Voicebar")
+            return
+        if not self._is_front(target):
+            dlog(f"activating target {target.localizedName()}")
+            on_main(lambda: target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
+            deadline = time.monotonic() + FOCUS_WAIT_S
+            while not self._is_front(target) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        name = target.localizedName() or "the target app"
+        pid = target.processIdentifier()
+        dlog(f"target app={_q(name)} pid={pid} front={self._is_front(target)}")
+        if not self._is_front(target):
+            # Don't type blindly: the text could land in a terminal, password field, etc.
+            self.status = f"Didn't type: {name} didn't come to the front. Click its text field and dictate again."
+            self.did = "Focus check failed, so nothing was typed."
+            dlog("skipped: focus check failed")
+            return
+        if self.hands_free:
+            info = focused_element_info(pid)
+            dlog(f"focused element: role={info['role']} subrole={info['subrole']} editable={info['editable']} "
+                 f"value_settable={info['value_settable']} error={info['error']}")
+            if not focus_allows_typing(info):
+                role = info["role"]
+                self.status = f"Click a text field first (focused: {role})"
+                self.did = f"Didn't type into {name}: focused element {role} is not a text field."
+                dlog(f"skipped: focused element {role} is not a text field; transcript kept in Voicebar window")
+                return
+        body, should_send = split_send_command(text, getattr(C, "SEND_WORD", None))
+        dlog(f"send command detected={should_send} body={_q(body)}")
+        held = wait_modifiers_released()
+        if held:
+            self.status = f"Didn't type: {'/'.join(held)} was held down. Release it and dictate again."
+            self.did = "Modifier key held, so nothing was typed (avoids accidental shortcuts)."
+            dlog(f"skipped: modifier guard, {held} still held after {MODIFIER_WAIT_S}s")
+            return
+        self.status = "Typing…"
+        if body:
+            type_text(body)
+            dlog(f"action: typed {len(body)} chars into {name} (pid={pid})")
+        if should_send:
+            if body:
+                time.sleep(0.03)
+            held = wait_modifiers_released()
+            if held:
+                self.did = f"Typed into {name}; didn't press Enter because {'/'.join(held)} was held down"
+                self.status = "Typed, but not sent."
+                dlog(f"skipped Enter: modifier guard, {held} still held")
+                self.heard = ""
+                return
+            press_enter()
+            dlog(f"action: pressed Enter in {name} (pid={pid})")
+        self.heard = ""
+        if should_send:
+            self.did = f"Typed and sent into {name}" if body else f"Pressed Enter in {name}"
+        else:
+            self.did = f"Typed into {name}"
+        self.status = "Done. Hold Right Option to dictate again."
 
 
 def single_instance():
