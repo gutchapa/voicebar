@@ -365,7 +365,11 @@ class Voicebar(rumps.App):
         try:
             self.level = float(np.sqrt(np.mean(np.square(data))))
         except Exception:
-            pass
+            return
+        # Mark speech so the silence auto-stop in _tick can end the clip.
+        if self.level >= getattr(C, "SPEECH_RMS", 0.008):
+            self.heard_speech = True
+            self.last_speech_t = time.monotonic()
 
     def toggle(self):
         if self.hands_free:
@@ -518,6 +522,20 @@ class Voicebar(rumps.App):
                 self.status = "Didn't catch anything. Hold Right Option and speak."
                 return
             target = self.target_app
+            if self.hands_free:
+                # In Hands-free, start() runs when the mode is switched on (often while
+                # Voicebar itself is in front) or right after the previous utterance, so
+                # target_app can be stale by the time the user clicks into the app they
+                # want. Type into whichever non-Voicebar app is frontmost now.
+                front = frontmost_app()
+                if front is not None and front.processIdentifier() != os.getpid() and not front.isTerminated():
+                    target = front
+                else:
+                    # Voicebar itself is in front: use the last other app that was frontmost.
+                    for cand in (self.prev_app, self.target_app):
+                        if cand is not None and cand.processIdentifier() != os.getpid() and not cand.isTerminated():
+                            target = cand
+                            break
             if target is None or target.isTerminated():
                 front = frontmost_app()
                 if front and front.processIdentifier() != os.getpid():
