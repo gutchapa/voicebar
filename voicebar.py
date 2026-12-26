@@ -78,6 +78,13 @@ HALLUCINATION_MIN_NGRAM_REPEATS = 6
 HALLUCINATION_MAX_CHARS_PER_SEC = 40.0
 HALLUCINATION_MIN_CPS_DURATION_S = 1.0
 HALLUCINATION_COMPRESSION_RATIO = 2.4
+# Whisper segment confidence: drop noise hallucinations such as "Kil Kaz contribui".
+WHISPER_NO_SPEECH_PROB = 0.6
+WHISPER_AVG_LOGPROB = -1.0
+HANDS_FREE_LOW_RMS = 0.012
+HANDS_FREE_SHORT_CLIP_S = 3.0
+HANDS_FREE_POOR_NO_SPEECH = 0.45
+HANDS_FREE_POOR_LOGPROB = -0.7
 
 
 def _transcript_tokens(text: str) -> list[str]:
@@ -101,6 +108,68 @@ def _max_consecutive_ngram_repeats(tokens: list[str], n: int) -> int:
             best = count
         i += 1
     return best
+
+
+def whisper_segment_stats(result) -> dict | None:
+    """Mean / all-segment no_speech_prob and avg_logprob from mlx_whisper output."""
+    segs = (result or {}).get("segments") if isinstance(result, dict) else None
+    if not segs:
+        return None
+    nsp, alp = [], []
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        try:
+            nsp.append(float(seg.get("no_speech_prob")))
+        except (TypeError, ValueError):
+            pass
+        try:
+            alp.append(float(seg.get("avg_logprob")))
+        except (TypeError, ValueError):
+            pass
+    if not nsp and not alp:
+        return None
+    stats = {
+        "no_speech_prob": nsp,
+        "avg_logprob": alp,
+        "mean_no_speech_prob": (sum(nsp) / len(nsp)) if nsp else None,
+        "mean_avg_logprob": (sum(alp) / len(alp)) if alp else None,
+        "all_no_speech": bool(nsp) and all(v > WHISPER_NO_SPEECH_PROB for v in nsp),
+        "all_low_logprob": bool(alp) and all(v < WHISPER_AVG_LOGPROB for v in alp),
+    }
+    return stats
+
+
+def whisper_segment_reject_reason(result, *, rms: float, duration_s: float,
+                                  hands_free_clip: bool) -> str | None:
+    """Return a skip reason when Whisper segments look like noise, else None."""
+    stats = whisper_segment_stats(result)
+    if not stats:
+        return None
+    mean_nsp = stats.get("mean_no_speech_prob")
+    mean_alp = stats.get("mean_avg_logprob")
+    if stats.get("all_no_speech") or (mean_nsp is not None and mean_nsp > WHISPER_NO_SPEECH_PROB):
+        return (f"no_speech_prob mean={mean_nsp} all={stats.get('all_no_speech')} "
+                f"avg_logprob mean={mean_alp} rms={rms:.4f}")
+    if stats.get("all_low_logprob") or (mean_alp is not None and mean_alp < WHISPER_AVG_LOGPROB):
+        return (f"avg_logprob mean={mean_alp} all={stats.get('all_low_logprob')} "
+                f"no_speech_prob mean={mean_nsp} rms={rms:.4f}")
+    if (hands_free_clip and rms < HANDS_FREE_LOW_RMS
+            and duration_s <= HANDS_FREE_SHORT_CLIP_S):
+        poor_nsp = mean_nsp is not None and mean_nsp > HANDS_FREE_POOR_NO_SPEECH
+        poor_alp = mean_alp is not None and mean_alp < HANDS_FREE_POOR_LOGPROB
+        if poor_nsp or poor_alp:
+            return (f"hands-free low rms={rms:.4f} duration={duration_s:.2f}s "
+                    f"no_speech_prob mean={mean_nsp} avg_logprob mean={mean_alp}")
+    return None
+
+
+def is_bare_send_word(text: str, word: str | None) -> bool:
+    """True when the utterance is only the send code word, ignoring trailing punctuation."""
+    if not text or not word:
+        return False
+    t = re.sub(r"[.!?,…]+$", "", " ".join(str(text).split())).strip()
+    return t.lower() == word.strip().lower()
 
 
 def hallucination_reason(text: str, duration_s: float | None = None) -> str | None:
@@ -455,6 +524,58 @@ def parse_app_route(text: str, app_names=(), installed=None):
     return None, text, None
 
 
+def parse_trailing_app_route(text: str, app_names=(), installed=None):
+    """Detect a trailing 'send it to <app>' / 'send to <app>' route.
+
+    Returns (app_name, body, kind) with kind "message", or (None, text, None).
+    A single trailing misheard token after the app name is ignored
+    ("... send it to Claude Brock"). Does not press Enter by itself.
+    """
+    if not text or not getattr(C, "APP_ROUTING", True):
+        return None, text, None
+    t = " ".join(text.split())
+    cands = route_candidates(app_names, installed=installed)
+    if not cands:
+        return None, text, None
+    names = "|".join(f"(?P<a{i}>{_name_pattern(s)})" for i, (s, _) in enumerate(cands))
+
+    def which(m):
+        for i, (_, real) in enumerate(cands):
+            if m.group(f"a{i}") is not None:
+                return real
+        return None
+
+    m = re.match(
+        rf"^(?P<body>.+?){_SEP}(?:please\s+)?"
+        rf"(?:send(?:\s+it)?|send\s+this|route(?:\s+it)?)\s+to\s+"
+        rf"(?:(?:the|this|my)\s+)?"
+        rf"(?:(?P<wrapper_before>app|application)\s+)?"
+        rf"(?P<app>{names})"
+        rf"(?:\s+(?P<wrapper_after>app|application))?"
+        rf"(?:\s+(?P<junk>[\w'-]+))?"
+        rf"[\s.!?]*$",
+        t, re.I,
+    )
+    if not m:
+        return None, text, None
+    body = _clean_body(m.group("body") or "")
+    app = which(m)
+    if not app or not body:
+        return None, text, None
+    junk = (m.group("junk") or "").strip()
+    # Keep a real trailing clause; only drop a short misheard token such as "Brock".
+    continuations = {
+        "please", "now", "thanks", "thank", "you", "tomorrow", "today", "tonight",
+        "later", "then", "after", "before", "because", "and", "or", "but", "if",
+        "when", "with", "for", "from", "about", "again", "too", "also",
+    }
+    if junk and junk.lower() in continuations:
+        return None, text, None
+    if junk and len(junk) > 12:
+        return None, text, None
+    return app, body, "message"
+
+
 def route_from_transcript(text: str, app_names=(), send_word: str | None = None, installed=None):
     """Split a trailing send command first, then look for an app route.
 
@@ -467,6 +588,11 @@ def route_from_transcript(text: str, app_names=(), send_word: str | None = None,
         body = re.sub(r"(?:[\s,;:]+|\A)and[\s,]*\Z", "", body, flags=re.I).rstrip(" ,;:-–—")
     app, msg, kind = parse_app_route(body, app_names, installed=installed)
     if app is None:
+        trail_src = body if should_send else text
+        trail_app, trail_body, trail_kind = parse_trailing_app_route(
+            trail_src, app_names, installed=installed)
+        if trail_app is not None:
+            return trail_app, trail_body, should_send, trail_kind
         return None, text, should_send, None
     return app, msg, should_send, kind
 
@@ -868,6 +994,7 @@ class Voicebar(rumps.App):
         self.cooldown_until = 0.0
         self.b_hf = None
         self.stt, self.lock = None, threading.Lock()
+        self._last_whisper = None
         self.status, self.heard, self.did = "Loading speech model…", "", ""
         self.panel, self.prev_app, self.target_app = None, None, None
         self.level = 0.0
@@ -1019,7 +1146,9 @@ class Voicebar(rumps.App):
             dlog("speech model failed to load: " + traceback.format_exc())
 
     def _transcribe_raw(self, audio):
-        return self.stt.transcribe(normalize_audio(audio), **stt_decode_options())["text"].strip()
+        result = self.stt.transcribe(normalize_audio(audio), **stt_decode_options()) or {}
+        self._last_whisper = result if isinstance(result, dict) else {"text": str(result)}
+        return str(self._last_whisper.get("text") or "").strip()
 
     def _transcribe(self, audio):
         with self.lock:
@@ -1276,6 +1405,7 @@ class Voicebar(rumps.App):
             dlog("skipped: microphone delivering silence")
             return
         self.status = "Transcribing…"
+        self._last_whisper = None
         raw = self._transcribe(audio)
         text = clean_transcript(raw)
         dlog(f"whisper raw={_q(raw)} cleaned={_q(text)}")
@@ -1285,6 +1415,16 @@ class Voicebar(rumps.App):
             dlog("skipped: empty transcript")
             return
         duration_s = len(audio) / RATE
+        hands_free_clip = bool(self.clip_hands_free or self.hands_free)
+        whisper_reason = whisper_segment_reject_reason(
+            getattr(self, "_last_whisper", None),
+            rms=rms, duration_s=duration_s, hands_free_clip=hands_free_clip,
+        )
+        if whisper_reason:
+            self.status = "Didn't catch anything. Hold Right Option and speak."
+            self.did = "Skipped a low-confidence or no-speech transcript. Nothing was typed."
+            dlog(f"skipped: whisper {whisper_reason} duration={duration_s:.2f}s text={_q(text)}")
+            return
         reason = hallucination_reason(text, duration_s)
         if reason:
             self.status = "Didn't catch anything. Hold Right Option and speak."
@@ -1295,6 +1435,9 @@ class Voicebar(rumps.App):
         # Hands-free clip flag is captured at start(): turning Hands-free off before _handle()
         # must not drop the Hands-free target / AX guards.
         hands_free_clip = bool(self.clip_hands_free or self.hands_free)
+        bare_send = is_bare_send_word(text, getattr(C, "SEND_WORD", None))
+        if bare_send:
+            dlog(f"brain decision: bare send word {_q(text)}; skipping app route and local LLM")
         route_app, route_body, route_send, route_kind = None, "", False, None
         try:
             names = [str(a.localizedName()) for a in running_gui_apps() if a.localizedName()]
@@ -1304,7 +1447,7 @@ class Voicebar(rumps.App):
             installed = discover_installed_apps()
         except Exception:
             installed = []
-        if getattr(C, "APP_ROUTING", True):
+        if getattr(C, "APP_ROUTING", True) and not bare_send:
             route_app, route_body, route_send, route_kind = route_from_transcript(
                 text, names, getattr(C, "SEND_WORD", None), installed=installed)
         routed = route_app is not None
@@ -1312,7 +1455,7 @@ class Voicebar(rumps.App):
         llm_dictate = False
         if routed:
             dlog(f"brain decision: app route app={route_app} kind={route_kind} body={_q(route_body)}")
-        elif getattr(C, "SMART_ROUTER", True):
+        elif getattr(C, "SMART_ROUTER", True) and not bare_send:
             local = brain.rules(text)
             if local and local.get("action") == "quit_app":
                 resolved = resolve_known_app(local.get("app", ""), names, installed=installed)
@@ -1688,6 +1831,15 @@ class Voicebar(rumps.App):
         if not plan:
             dlog(f"llm fallback: {call.get('fallback') or 'no plan'}; using rule/escalation path")
             return None
+        grounded = brain.ground_llm_plan(
+            plan, text, text_field_focused=focused, frontmost_app=app_name
+        )
+        if grounded is None:
+            dlog(f"llm grounding rejected plan={plan!r}; using rule/escalation path")
+            return None
+        if grounded != plan:
+            dlog(f"llm grounding: raw={plan!r} grounded={grounded!r}")
+        plan = grounded
         action = plan.get("action")
         dlog(f"brain decision: llm action={action} plan={plan!r}")
         if action == "open_app":
@@ -1708,6 +1860,9 @@ class Voicebar(rumps.App):
                 speak_feedback(f"I couldn't find {spoken}.")
                 return "handled"
             msg = plan.get("text") or ""
+            if msg and not brain.text_grounded_in_transcript(msg, text):
+                dlog(f"llm route text rejected as ungrounded: {_q(msg)}")
+                msg = brain.strip_route_affixes(text, resolved)
             send = bool(plan.get("send")) or send_from_speech
             return (resolved, msg, send, "message" if msg else "switch")
         if action in ("quit_app", "open_url", "search", "key", "scroll", "volume"):

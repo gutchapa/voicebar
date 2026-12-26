@@ -48,6 +48,7 @@ def _vb(transcript, *, hands_free=False, clip_hands_free=False, target=None, pre
     vb.did = ""
     vb.mic_name = "test-mic"
     vb.lock = threading.Lock()
+    vb._last_whisper = None
     vb._transcribe = lambda _audio: transcript
     return vb
 
@@ -188,6 +189,8 @@ class EscalationHandleTests(unittest.TestCase):
                 {"name": "Claude", "spoken": ["Claude"], "path": "/Applications/Claude.app"},
             ]),
             mock.patch.object(V.time, "sleep", return_value=None),
+            mock.patch.object(C, "LOCAL_LLM_ENABLED", False),
+            mock.patch.object(brain, "classify", return_value=None),
         ]
         for p in self.patches:
             p.start()
@@ -277,8 +280,10 @@ class EscalationHandleTests(unittest.TestCase):
                  target=self.claude, prev=self.claude)
         with mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
              mock.patch.object(V, "running_gui_apps", return_value=[self.claude]), \
-             mock.patch.object(V, "frontmost_app", return_value=self.claude):
+             mock.patch.object(V, "frontmost_app", return_value=self.claude), \
+             mock.patch.object(brain.subprocess, "Popen") as popen:
             vb._handle_inner(_speech_audio())
+        popen.assert_not_called()
         self.assertEqual(self.typed, ["open the notes I wrote today"])
 
     def test_axgroup_without_command_still_escalates_instead_of_silent_fail(self):

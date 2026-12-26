@@ -94,7 +94,7 @@ _SYSTEM_PROMPT = """You are Voicebar's offline intent router. Reply with one JSO
 Schema (pick exactly one action):
 {"action":"open_app","app":"Finder"}
 {"action":"quit_app","app":"Music"}
-{"action":"route_app","app":"Claude","text":"hi","send":false}
+{"action":"route_app","app":"Claude","text":"the meeting is at noon","send":false}
 {"action":"open_url","url":"https://example.com"}
 {"action":"search","site":"youtube","q":"rain sounds"}
 {"action":"volume","dir":"up"}
@@ -107,13 +107,16 @@ Schema (pick exactly one action):
 
 Rules:
 - Conversational filler before a command is still a command. "Good job, good job, now switch to finder" is open_app Finder, even if a text field is focused.
+- Use open_app, quit_app, or route_app only when the user actually named that app. Never pick the frontmost app just because it is open.
 - If the user wants another app opened, switched, or focused, use open_app. Do not dictate that sentence.
-- Ordinary prose or a message meant for the focused text field is dictate. Keep the original words in text.
-- "tell Claude hi" is route_app. Set send true only if the user said send it.
+- Ordinary prose, questions, and messages meant for the focused text field are dictate. Copy the original words into text. Never replace them with a shorter example.
+- A question such as "Okay, what is the title now?" is dictate when a text field is focused, unless the user clearly asked to open, quit, or switch an app.
+- "tell Claude the meeting is at noon" is route_app. The text must be words the user actually spoke. Set send true only if the user said send it.
 - Complex or multi-step tasks local Mac actions cannot do (install apps, check email, fix bugs) are escalate. Keep the request in text. Never invent extra steps.
 - volume dir is up, down, or mute. scroll dir is up or down.
 - Use ignore only for accidental self-talk with no command and no dictation. If a text field is focused and the words could be typed, choose dictate.
 - If unsure and text_field_focused is true, choose dictate. If unsure and it is false, choose escalate.
+- Never copy a few-shot JSON example unless it matches this utterance.
 """
 
 _FEW_SHOTS = [
@@ -138,8 +141,16 @@ _FEW_SHOTS = [
         '{"action":"dictate","text":"please write this into the editor"}',
     ),
     (
-        'utterance: tell Claude hi\ntext_field_focused: true\nfrontmost_app: Notes',
-        '{"action":"route_app","app":"Claude","text":"hi","send":false}',
+        'utterance: Okay, what is the title now?\ntext_field_focused: true\nfrontmost_app: Grok Bot',
+        '{"action":"dictate","text":"Okay, what is the title now?"}',
+    ),
+    (
+        'utterance: tell Claude the meeting is at noon\ntext_field_focused: true\nfrontmost_app: Notes',
+        '{"action":"route_app","app":"Claude","text":"the meeting is at noon","send":false}',
+    ),
+    (
+        'utterance: Hey so let us meet after lunch and go over the notes from yesterday\ntext_field_focused: true\nfrontmost_app: Claude',
+        '{"action":"dictate","text":"Hey so let us meet after lunch and go over the notes from yesterday"}',
     ),
     (
         'utterance: volume up\ntext_field_focused: false\nfrontmost_app: Music',
@@ -606,6 +617,128 @@ def normalize_plan(obj: dict, utterance: str) -> dict | None:
     return None
 
 
+_TOKEN = re.compile(r"[A-Za-z0-9']+")
+_GENERIC_APP_WORDS = {
+    "app", "application", "the", "and", "for", "with", "from", "bot",
+}
+
+
+def _tokens(text: str) -> list[str]:
+    return [t.lower() for t in _TOKEN.findall(text or "")]
+
+
+def spoken_names_for_app(app: str) -> list[str]:
+    """Canonical app name plus configured aliases."""
+    names = []
+    want = " ".join((app or "").lower().split())
+    if app:
+        names.append(app)
+    for spoken, real in (getattr(C, "APP_ALIASES", {}) or {}).items():
+        if not spoken or not real:
+            continue
+        if " ".join(str(real).lower().split()) == want or " ".join(str(spoken).lower().split()) == want:
+            names.append(str(spoken))
+            names.append(str(real))
+    out, seen = [], set()
+    for name in names:
+        key = " ".join(str(name).lower().split())
+        if key and key not in seen:
+            seen.add(key)
+            out.append(str(name))
+    return out
+
+
+def app_mentioned_in_transcript(app: str, transcript: str) -> bool:
+    """True when the spoken text names the app, an alias, or its significant words."""
+    heard = " ".join((transcript or "").lower().split())
+    if not app or not heard:
+        return False
+    heard_tokens = set(_tokens(heard))
+    for name in spoken_names_for_app(app):
+        n = " ".join(name.lower().split())
+        if n and n in heard:
+            return True
+        words = [w for w in _tokens(n) if len(w) >= 4 and w not in _GENERIC_APP_WORDS]
+        if words and all(w in heard_tokens or w in heard for w in words):
+            return True
+        # Short names such as "TV" still need an exact token match.
+        short = [w for w in _tokens(n) if w not in _GENERIC_APP_WORDS]
+        if short and all(w in heard_tokens for w in short):
+            return True
+    return False
+
+
+def text_grounded_in_transcript(candidate: str, transcript: str) -> bool:
+    """True when most words in candidate were actually spoken."""
+    words = _tokens(candidate)
+    if not words:
+        return True
+    spoken = set(_tokens(transcript))
+    if not spoken:
+        return False
+    hits = sum(1 for w in words if w in spoken)
+    return hits == len(words) or (hits / len(words) >= 0.7 and hits >= 1)
+
+
+def strip_route_affixes(transcript: str, app: str) -> str:
+    """Drop a leading/trailing app-routing phrase and keep the original message words."""
+    t = " ".join((transcript or "").split())
+    names = spoken_names_for_app(app)
+    names = sorted(names, key=len, reverse=True)
+    name_re = "|".join(re.escape(n) for n in names if n)
+    if not name_re:
+        return t
+    t = re.sub(
+        rf"^(?:hey|ok|okay|please|now|good job)[\s,]+",
+        "", t, flags=re.I,
+    )
+    t = re.sub(
+        rf"^(?:please\s+)?(?:tell|ask|message|say to|send(?:\s+a)?(?:\s+message)?\s+to)\s+"
+        rf"(?:the\s+)?(?:{name_re})(?:\s+app)?(?:\s+|[,:]\s*)",
+        "", t, flags=re.I,
+    )
+    t = re.sub(
+        rf"[\s,]+(?:please\s+)?(?:send(?:\s+it)?|send\s+this|route(?:\s+it)?)\s+to\s+"
+        rf"(?:the\s+)?(?:{name_re})(?:\s+app)?(?:\s+[\w'-]+)?[\s.!?]*$",
+        "", t, flags=re.I,
+    )
+    return t.strip(" ,;:-") or " ".join((transcript or "").split())
+
+
+def ground_llm_plan(plan: dict, utterance: str, *, text_field_focused: bool = False,
+                    frontmost_app: str = "") -> dict | None:
+    """Reject ungrounded app actions and invented dictate/route text.
+
+    Returns a safe plan, or None so the caller can use the previous fallback path.
+    """
+    if not isinstance(plan, dict):
+        return None
+    action = plan.get("action")
+    spoken = " ".join((utterance or "").split())
+    if action in ("open_app", "quit_app", "route_app"):
+        app = str(plan.get("app") or "").strip()
+        if not app_mentioned_in_transcript(app, spoken):
+            if text_field_focused:
+                return {"action": "dictate", "text": spoken}
+            return None
+        if action == "route_app":
+            body = str(plan.get("text") or "").strip()
+            if body and not text_grounded_in_transcript(body, spoken):
+                front = " ".join((frontmost_app or "").lower().split())
+                target = " ".join(app.lower().split())
+                if front and (front == target or target in front or front in target):
+                    return {"action": "dictate", "text": spoken}
+                stripped = strip_route_affixes(spoken, app)
+                return {"action": "route_app", "app": app, "text": stripped,
+                        "send": bool(plan.get("send"))}
+        return plan
+    if action == "dictate":
+        return {"action": "dictate", "text": spoken}
+    if action == "escalate":
+        return {"action": "escalate", "text": spoken}
+    return plan
+
+
 def classify(utterance: str, *, text_field_focused: bool = False, frontmost_app: str = "") -> dict | None:
     """Classify an utterance with the local 0.8B model.
 
@@ -650,8 +783,18 @@ def classify(utterance: str, *, text_field_focused: bool = False, frontmost_app:
         if not plan_obj:
             _record_call(None, latency, "unparseable LLM reply")
             return None
-        _record_call(plan_obj.get("action"), latency, None)
-        return plan_obj
+        grounded = ground_llm_plan(
+            plan_obj, text,
+            text_field_focused=bool(text_field_focused),
+            frontmost_app=frontmost_app or "",
+        )
+        if grounded is None:
+            _record_call(plan_obj.get("action"), latency, "ungrounded LLM app action")
+            return None
+        if grounded != plan_obj:
+            _log(f"llm grounding: raw={plan_obj!r} grounded={grounded!r}")
+        _record_call(grounded.get("action"), latency, None)
+        return grounded
     except Exception as e:
         latency = int((time.monotonic() - t0) * 1000)
         _record_call(None, latency, f"LLM timeout or error: {e!r}")

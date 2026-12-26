@@ -31,7 +31,6 @@ C.DEBUG_LOG = False
 C.SMART_ROUTER = True
 C.SPEAK_FEEDBACK = True
 C.ESCALATE_AUTO_SEND = False
-C.LOCAL_LLM_ENABLED = True
 
 
 AX_TEXT = {
@@ -61,6 +60,7 @@ def _vb(transcript, *, hands_free=False, clip_hands_free=False, target=None, pre
     vb.did = ""
     vb.mic_name = "test-mic"
     vb.lock = threading.Lock()
+    vb._last_whisper = None
     vb._transcribe = lambda _audio: transcript
     return vb
 
@@ -98,7 +98,35 @@ class ParseAndPromptTests(unittest.TestCase):
         self.assertIn("text_field_focused: true", blob)
         self.assertIn("frontmost_app: Claude", blob)
         self.assertIn('{"action":"open_app","app":"Finder"}', blob)
+        self.assertNotIn('"text":"hi"', blob)
         self.assertEqual(messages[-1]["role"], "user")
+
+    def test_grounding_rejects_unmentioned_app_and_invented_text(self):
+        grounded = brain.ground_llm_plan(
+            {"action": "open_app", "app": "Grok Bot"},
+            "Okay, what is the title now?",
+            text_field_focused=True, frontmost_app="Grok Bot",
+        )
+        self.assertEqual(grounded["action"], "dictate")
+        self.assertEqual(grounded["text"], "Okay, what is the title now?")
+        spoken = "Hey so let's meet after lunch and review the notes"
+        grounded = brain.ground_llm_plan(
+            {"action": "route_app", "app": "Grok Bot", "text": "hi", "send": False},
+            spoken, text_field_focused=True, frontmost_app="Claude",
+        )
+        self.assertEqual(grounded["action"], "dictate")
+        self.assertEqual(grounded["text"], spoken)
+        grounded = brain.ground_llm_plan(
+            {"action": "dictate", "text": "rewritten by the model"},
+            "please write this into the editor",
+            text_field_focused=True, frontmost_app="Claude",
+        )
+        self.assertEqual(grounded["text"], "please write this into the editor")
+        self.assertTrue(brain.app_mentioned_in_transcript("Finder", FILLER_SWITCH))
+        self.assertFalse(brain.app_mentioned_in_transcript("Grok Bot", "Okay, what is the title now?"))
+        self.assertTrue(V.is_bare_send_word("Send it.", "send it"))
+        self.assertTrue(V.is_bare_send_word("send it!", "send it"))
+        self.assertFalse(V.is_bare_send_word("please send it later", "send it"))
 
     def test_parse_llm_json_from_fenced_or_noisy_reply(self):
         self.assertEqual(
@@ -118,7 +146,7 @@ class ParseAndPromptTests(unittest.TestCase):
 class ClassifyHttpTests(unittest.TestCase):
     def setUp(self):
         C.LOCAL_LLM_ENABLED = True
-        self.addCleanup(lambda: setattr(C, "LOCAL_LLM_ENABLED", True))
+        self.addCleanup(lambda: setattr(C, "LOCAL_LLM_ENABLED", False))
         brain.shutdown_llm()
 
     def tearDown(self):
@@ -199,6 +227,7 @@ class ClassifyHttpTests(unittest.TestCase):
 class LlamaServerLifecycleTests(unittest.TestCase):
     def setUp(self):
         C.LOCAL_LLM_ENABLED = True
+        self.addCleanup(lambda: setattr(C, "LOCAL_LLM_ENABLED", False))
         brain.shutdown_llm()
         self.tmp = tempfile.TemporaryDirectory()
         self.gguf = Path(self.tmp.name) / "Qwen3.5-0.8B-Q4_K_M.gguf"
@@ -286,6 +315,7 @@ class LlamaServerLifecycleTests(unittest.TestCase):
 class HandleLlmRoutingTests(unittest.TestCase):
     def setUp(self):
         C.LOCAL_LLM_ENABLED = True
+        self.addCleanup(lambda: setattr(C, "LOCAL_LLM_ENABLED", False))
         self.claude = FakeApp("Claude", 11, policy=0)
         self.finder = FakeApp("Finder", 3, policy=0)
         self.grok = FakeApp("Grok Bot", 99, policy=0)
@@ -439,6 +469,65 @@ class HandleLlmRoutingTests(unittest.TestCase):
         self.assertEqual(self.typed, ["Install YouTube Music"])
         self.assertEqual(self.entered, [])
         self.assertIn("Grok Bot", vb.did)
+
+    def test_bare_send_it_presses_enter_without_llm(self):
+        NSWorkspace.sharedWorkspace()._front = self.grok
+        vb = _vb("Send it.", clip_hands_free=True, target=self.grok, prev=self.grok)
+        with mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(brain, "classify") as classify, \
+             mock.patch.object(V, "find_running_app", return_value=self.grok):
+            vb._handle_inner(_speech_audio())
+        classify.assert_not_called()
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.entered, [True])
+        self.assertFalse(self.claude.activated)
+
+    def test_ungrounded_open_app_does_not_switch_frontmost_grok_bot(self):
+        NSWorkspace.sharedWorkspace()._front = self.grok
+        vb = _vb("Okay, what is the title now?", clip_hands_free=True,
+                 target=self.grok, prev=self.grok)
+        with mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(brain, "classify", return_value={
+                 "action": "open_app", "app": "Grok Bot",
+             }), \
+             mock.patch.object(V, "find_running_app", return_value=self.grok):
+            vb._handle_inner(_speech_audio())
+        self.assertEqual(self.typed, ["Okay, what is the title now?"])
+        self.assertIn("Grok Bot", vb.did)
+        self.assertFalse(self.finder.activated)
+
+    def test_invented_route_text_does_not_replace_long_dictation(self):
+        NSWorkspace.sharedWorkspace()._front = self.claude
+        spoken = (
+            "Hey, so let's meet you after lunch and go over the notes from yesterday "
+            "before we send the draft to the team this afternoon"
+        )
+        vb = _vb(spoken, clip_hands_free=True, target=self.claude, prev=self.claude)
+        with mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(brain, "classify", return_value={
+                 "action": "route_app", "app": "Grok Bot", "text": "hi", "send": False,
+             }):
+            vb._handle_inner(_speech_audio())
+        self.assertEqual(self.typed, [spoken])
+        self.assertFalse(self.grok.activated)
+        self.assertNotIn("hi", self.typed)
+
+    def test_trailing_send_it_to_claude_routes_without_auto_enter(self):
+        NSWorkspace.sharedWorkspace()._front = self.music
+        spoken = "Please review the quarterly numbers and the launch plan, send it to Claude"
+        vb = _vb(spoken, clip_hands_free=True, target=self.music, prev=self.music)
+        with mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(brain, "classify") as classify, \
+             mock.patch.object(V, "find_running_app", side_effect=lambda name: {
+                 "Claude": self.claude, "Music": self.music, "Grok Bot": self.grok,
+             }.get(name)):
+            vb._handle_inner(_speech_audio())
+        classify.assert_not_called()
+        self.assertEqual(len(self.typed), 1)
+        self.assertIn("quarterly numbers", self.typed[0])
+        self.assertNotIn("send it to Claude", self.typed[0].lower())
+        self.assertEqual(self.entered, [])
+        self.assertTrue(self.claude.activated)
 
     def test_fast_volume_rule_skips_llm(self):
         vb = _vb("volume up", clip_hands_free=True, target=self.claude, prev=self.claude)

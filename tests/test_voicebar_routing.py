@@ -62,6 +62,7 @@ def _vb(transcript, *, hands_free=False, clip_hands_free=False, target=None, pre
     vb.did = ""
     vb.mic_name = "test-mic"
     vb.lock = threading.Lock()
+    vb._last_whisper = None
     vb._transcribe = lambda _audio: transcript
     return vb
 
@@ -202,6 +203,37 @@ class ParseAppRouteTests(unittest.TestCase):
         self.assertEqual(self.parse("Write hello in Notes"), ("Notes", "hello", "message"))
         self.assertEqual(self.parse("type hello into Claude"), ("Claude", "hello", "message"))
 
+    def test_trailing_send_it_to_known_app(self):
+        names = self.names + ["Claude"]
+        app, body, send, kind = V.route_from_transcript(
+            "Please review the quarterly numbers and the launch plan, send it to Claude",
+            names, "send it", installed=[],
+        )
+        self.assertEqual(app, "Claude")
+        self.assertEqual(kind, "message")
+        self.assertFalse(send)
+        self.assertIn("quarterly numbers", body)
+        self.assertNotIn("send it to Claude", body.lower())
+        app, body, send, kind = V.route_from_transcript(
+            "Please review the quarterly numbers, send it to Claude Brock",
+            names, "send it", installed=[],
+        )
+        self.assertEqual((app, kind, send), ("Claude", "message", False))
+        self.assertIn("quarterly numbers", body)
+        app, body, send, kind = V.route_from_transcript(
+            "Please review the quarterly numbers, send to Claude",
+            names, "send it", installed=[],
+        )
+        self.assertEqual((app, kind, send), ("Claude", "message", False))
+        app, body, kind = V.parse_trailing_app_route(
+            "hello there send it to mom", names, installed=[]
+        )
+        self.assertIsNone(app)
+        app, body, kind = V.parse_trailing_app_route(
+            "I will send it to Claude tomorrow", names, installed=[]
+        )
+        self.assertIsNone(app)
+
     def test_say_message_to_person_stays_dictation(self):
         for text in (
             "Say hi to mom",
@@ -320,6 +352,7 @@ class HandleRoutingTests(unittest.TestCase):
                 {"name": "Claude", "spoken": ["Claude"], "path": "/Applications/Claude.app"},
             ]),
             mock.patch.object(V.time, "sleep", return_value=None),
+            mock.patch.object(C, "LOCAL_LLM_ENABLED", False),
         ]
         for p in self.patches:
             p.start()
@@ -462,6 +495,81 @@ class HallucinationGuardTests(unittest.TestCase):
         self.assertIn("compression_ratio_threshold", src)
         self.assertIn('os.environ.setdefault("HF_HUB_OFFLINE", "1")', src)
 
+    def test_whisper_noise_segments_are_rejected(self):
+        result = {
+            "text": "Kil Kaz contribui",
+            "segments": [
+                {"no_speech_prob": 0.91, "avg_logprob": -1.4, "text": "Kil Kaz contribui"},
+            ],
+        }
+        reason = V.whisper_segment_reject_reason(
+            result, rms=0.0109, duration_s=2.22, hands_free_clip=True
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("no_speech_prob", reason)
+        self.assertIn("rms=0.0109", reason)
+
+    def test_whisper_low_logprob_is_rejected(self):
+        result = {
+            "text": "maybe something",
+            "segments": [{"no_speech_prob": 0.2, "avg_logprob": -1.3}],
+        }
+        reason = V.whisper_segment_reject_reason(
+            result, rms=0.04, duration_s=1.5, hands_free_clip=False
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("avg_logprob", reason)
+
+    def test_push_to_talk_quiet_voice_is_kept_when_whisper_is_confident(self):
+        result = {
+            "text": "please write this into the editor",
+            "segments": [{"no_speech_prob": 0.08, "avg_logprob": -0.22}],
+        }
+        self.assertIsNone(V.whisper_segment_reject_reason(
+            result, rms=0.0109, duration_s=2.22, hands_free_clip=False
+        ))
+
+    def test_hands_free_low_rms_short_clip_with_poor_stats_is_rejected(self):
+        result = {
+            "text": "Kil Kaz contribui",
+            "segments": [{"no_speech_prob": 0.52, "avg_logprob": -0.85}],
+        }
+        reason = V.whisper_segment_reject_reason(
+            result, rms=0.0109, duration_s=2.22, hands_free_clip=True
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("hands-free low rms", reason)
+
+    def test_handle_skips_whisper_noise_hallucination(self):
+        grok = FakeApp("Grok Bot", 99, policy=0)
+        NSWorkspace.sharedWorkspace()._front = grok
+        NSWorkspace.sharedWorkspace()._apps = [grok]
+        typed = []
+        vb = _vb("Kil Kaz contribui", hands_free=True, clip_hands_free=True, target=grok, prev=grok)
+
+        def fake_transcribe(_audio):
+            vb._last_whisper = {
+                "text": "Kil Kaz contribui",
+                "segments": [{"no_speech_prob": 0.88, "avg_logprob": -1.25}],
+            }
+            return "Kil Kaz contribui"
+
+        vb._transcribe = fake_transcribe
+        quiet = np.full(int(V.RATE * 2.22), 0.0109, dtype=np.float32)
+        with mock.patch.object(V, "type_text", side_effect=lambda t: typed.append(t)), \
+             mock.patch.object(V, "running_gui_apps", return_value=[grok]), \
+             mock.patch.object(V, "frontmost_app", return_value=grok), \
+             mock.patch.object(V, "discover_installed_apps", return_value=[]), \
+             mock.patch.object(V.time, "sleep", return_value=None), \
+             mock.patch.object(C, "LOCAL_LLM_ENABLED", False), \
+             mock.patch.object(V, "dlog") as dlog:
+            vb._handle_inner(quiet)
+        self.assertEqual(typed, [])
+        self.assertIn("Didn't catch anything", vb.status)
+        logged = " ".join(str(c) for c in dlog.call_args_list)
+        self.assertIn("no_speech_prob", logged)
+        self.assertIn("avg_logprob", logged)
+
     def test_handle_skips_typing_telefonmiers_loop(self):
         grok = FakeApp("Grok Bot", 99, policy=0)
         NSWorkspace.sharedWorkspace()._front = grok
@@ -472,7 +580,8 @@ class HallucinationGuardTests(unittest.TestCase):
              mock.patch.object(V, "running_gui_apps", return_value=[grok]), \
              mock.patch.object(V, "frontmost_app", return_value=grok), \
              mock.patch.object(V, "discover_installed_apps", return_value=[]), \
-             mock.patch.object(V.time, "sleep", return_value=None):
+             mock.patch.object(V.time, "sleep", return_value=None), \
+             mock.patch.object(C, "LOCAL_LLM_ENABLED", False):
             vb._handle_inner(_speech_audio(2.91))
         self.assertEqual(typed, [])
         self.assertIn("hallucinated", vb.did.lower())
