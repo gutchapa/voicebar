@@ -13,10 +13,12 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import fcntl
 import traceback
+import plistlib
 import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import objc
@@ -114,9 +116,21 @@ def split_send_command(text: str, word: str | None) -> tuple[str, bool]:
 # ---- spoken app routing -----------------------------------------------------------
 SWITCH_WAIT_S = 1.0        # how long to wait for a routed-to app to become frontmost
 SWITCH_SETTLE_S = 0.15     # short pause after it is frontmost so its text field is ready
+LAUNCH_WAIT_S = 6.0        # how long to wait for a newly launched app to show up as running
+OPEN_BIN = "/usr/bin/open"
+APP_SCAN_DIRS = (
+    "/Applications",
+    "/Applications/Utilities",
+    "/System/Applications",
+    "/System/Applications/Utilities",
+    os.path.expanduser("~/Applications"),
+)
+# NSApplicationActivationPolicyRegular == 0. Accessory / prohibited apps are not dictation targets.
+ACTIVATION_POLICY_REGULAR = 0
 
 # Polite / filler lead-ins that may come before a routing command (repeatable).
-_LEADIN = (r"(?:(?:hey|hi|okay|ok|so|yeah|yes|now|well|um+|uh+|please|can you|could you|would you|will you|"
+_LEADIN = (r"(?:(?:hello|hey|hi|okay|ok|so|yeah|yes|now|well|um+|uh+|please|voicebar|"
+           r"can you|could you|would you|will you|"
            r"you can|i want you to|i'd like you to|i would like you to|what i want to know is|i want to know if)[\s,]+)*")
 _SEP = r"[\s,:;–—-]+"
 _MSG_VERBS = (
@@ -131,21 +145,122 @@ _MSG_VERBS = (
     r"|put\s+(?:this|that|it)\s+in(?:to)?"
     r")")
 _TELL_VERBS = r"(?:tell|ask|message)"
-_SWITCH_VERBS = r"(?:switch\s+to|switch\s+over\s+to|open|go\s+to|focus(?:\s+on)?|bring\s+up)"
+_SWITCH_VERBS = r"(?:switch\s+to|switch\s+over\s+to|open|launch|start|go\s+to|focus(?:\s+on)?|bring\s+up)"
 # Filler after a message verb: "send a message to Grok Bot and send it" -> no message body.
 _NO_BODY = {"", "and", "please", "and please"}
+# After a finished switch/open command: punctuation, a polite closer, or a new sentence.
+_SWITCH_POLITE_TAIL = re.compile(
+    r"^[\s,]*(?:please|thanks|thank you|now)?[\s.!?]*$", re.I)
+_SWITCH_SENTENCE_TAIL = re.compile(r"^[.!?]+(?:\s+.*)?$", re.S)
 
 
 def _norm_name(s: str) -> str:
     return " ".join(str(s).lower().split())
 
 
-def route_candidates(app_names=()) -> list[tuple[str, str]]:
-    """(spoken name, macOS app name) pairs: config.APP_ALIASES plus running app names, longest spoken first."""
+def _iter_app_bundles(root) -> list[str]:
+    """`.app` bundles directly under root, plus one nested folder level (e.g. Adobe Photoshop)."""
+    out = []
+    try:
+        entries = list(Path(root).iterdir())
+    except OSError:
+        return out
+    for p in entries:
+        try:
+            if p.suffix == ".app" and p.is_dir():
+                out.append(str(p))
+            elif p.is_dir() and not p.name.startswith("."):
+                for c in p.iterdir():
+                    if c.suffix == ".app" and c.is_dir():
+                        out.append(str(c))
+        except OSError:
+            continue
+    return out
+
+
+def _bundle_names(bundle_path: str) -> tuple[str, list[str]]:
+    """(display name used to find/launch the app, spoken names including the bundle stem)."""
+    stem = Path(bundle_path).stem
+    spoken = [stem]
+    display = stem
+    info = Path(bundle_path) / "Contents" / "Info.plist"
+    try:
+        with open(info, "rb") as f:
+            pl = plistlib.load(f)
+        for key in ("CFBundleDisplayName", "CFBundleName"):
+            v = pl.get(key)
+            if isinstance(v, str) and v.strip():
+                display = v.strip()
+                break
+        for key in ("CFBundleDisplayName", "CFBundleName"):
+            v = pl.get(key)
+            if isinstance(v, str) and v.strip() and v.strip() not in spoken:
+                spoken.append(v.strip())
+    except Exception:
+        pass
+    return display, spoken
+
+
+def discover_installed_apps(scan_dirs=None) -> list[dict]:
+    """Installed .app bundles from the usual macOS application folders. Never raises.
+
+    Each item is {"name": display name, "spoken": [names], "path": bundle path}.
+    Tests pass scan_dirs so this can run on Linux without a real /Applications tree.
+    """
+    dirs = list(scan_dirs) if scan_dirs is not None else list(APP_SCAN_DIRS)
+    found, seen = [], set()
+    for d in dirs:
+        for bundle in _iter_app_bundles(d):
+            try:
+                key = os.path.realpath(bundle)
+            except OSError:
+                key = bundle
+            if key in seen:
+                continue
+            seen.add(key)
+            display, spoken = _bundle_names(bundle)
+            found.append({"name": display, "spoken": spoken, "path": bundle})
+    return found
+
+
+def installed_app_path(app_name: str, installed=None) -> str | None:
+    """Filesystem path of an installed app matching app_name, or None."""
+    if not app_name:
+        return None
+    want = _norm_name(app_name)
+    apps = installed if installed is not None else discover_installed_apps()
+    for item in apps or ():
+        names = [item.get("name")] + list(item.get("spoken") or ())
+        if any(n and _norm_name(n) == want for n in names):
+            return item.get("path")
+    return None
+
+
+def route_candidates(app_names=(), installed=None) -> list[tuple[str, str]]:
+    """(spoken name, macOS app name) pairs: aliases, installed apps, running names; longest spoken first."""
     pairs = {}
     for spoken, real in (getattr(C, "APP_ALIASES", {}) or {}).items():
         if spoken and real:
             pairs.setdefault(_norm_name(spoken), str(real))
+    if installed is None:
+        try:
+            installed = discover_installed_apps()
+        except Exception:
+            installed = []
+    for item in installed or ():
+        if isinstance(item, dict):
+            real = item.get("name")
+            spoken_names = list(item.get("spoken") or ())
+            if real:
+                spoken_names.append(real)
+        else:
+            real = item
+            spoken_names = [item]
+        if not real:
+            continue
+        for spoken in spoken_names:
+            if spoken and str(spoken).strip():
+                pairs.setdefault(_norm_name(spoken), str(real))
     for n in app_names or ():
         if n and str(n).strip():
             pairs.setdefault(_norm_name(n), str(n))
@@ -168,21 +283,39 @@ def _clean_body(s: str) -> str:
     return "" if s.lower().strip(" .!?,") in _NO_BODY else s
 
 
-def parse_app_route(text: str, app_names=()):
+def _switch_tail_ok(tail: str, had_wrapper: bool) -> bool:
+    """True when leftover words after a switch/open command can be ignored.
+
+    Whole-utterance commands still match with empty / punctuation tails. Trailing chatter is
+    ignored only when the command already ended a sentence ("... app? Papa...") or the speaker
+    marked the target with "app"/"application". Ordinary dictation such as "open the notes I
+    wrote" does not match.
+    """
+    t = tail or ""
+    if _SWITCH_POLITE_TAIL.match(t):
+        return True
+    if _SWITCH_SENTENCE_TAIL.match(t):
+        return True
+    if had_wrapper and t.strip(" \t.!?"):
+        return True
+    return False
+
+
+def parse_app_route(text: str, app_names=(), installed=None):
     """Detect a spoken app-routing command.
 
     Returns (app_name, message, kind) where kind is "message" or "switch", or (None, text, None)
-    when text is not a routing command for a known alias / running app. A trailing "send it"
-    should be removed first (see route_from_transcript).
+    when text is not a routing command for a known alias / installed / running app. A trailing
+    "send it" should be removed first (see route_from_transcript).
     """
     if not text or not getattr(C, "APP_ROUTING", True):
         return None, text, None
     t = " ".join(text.split())
-    cands = route_candidates(app_names)
+    cands = route_candidates(app_names, installed=installed)
     if not cands:
         return None, text, None
     names = "|".join(f"(?P<a{i}>{_name_pattern(s)})" for i, (s, _) in enumerate(cands))
-    app_re = rf"(?:the\s+|this\s+)?(?P<app>{names})(?:\s+app)?"
+    app_re = rf"(?:the\s+|this\s+|my\s+)?(?P<app>{names})(?:\s+(?P<wrapper>app|application))?"
 
     def which(m):
         for i, (_, real) in enumerate(cands):
@@ -190,12 +323,14 @@ def parse_app_route(text: str, app_names=()):
                 return real
         return None
 
-    # 1) switch / open / go to / focus <app>   (whole utterance, no message)
-    m = re.match(rf"^{_LEADIN}{_SWITCH_VERBS}\s+{app_re}[\s.!?,]*$", t, re.I)
-    if m:
+    # 1) switch / open / launch / start / go to / focus <app>
+    #    Trailing chatter is allowed only for a finished command (see _switch_tail_ok).
+    m = re.match(rf"^{_LEADIN}{_SWITCH_VERBS}\s+{app_re}(?P<tail>.*)$", t, re.I)
+    if m and _switch_tail_ok(m.group("tail") or "", bool(m.group("wrapper"))):
         return which(m), "", "switch"
 
     # 2) tell / ask / message <app> [to|that] <message>
+    #    Trailing speech stays in the message; do not strip it.
     m = re.match(rf"^{_LEADIN}{_TELL_VERBS}\s+{app_re}(?:{_SEP}(?:to\s+|that\s+)?(?P<msg>.*)|(?P<end>[\s.!?]*))$",
                  t, re.I)
     if m:
@@ -212,7 +347,7 @@ def parse_app_route(text: str, app_names=()):
     return None, text, None
 
 
-def route_from_transcript(text: str, app_names=(), send_word: str | None = None):
+def route_from_transcript(text: str, app_names=(), send_word: str | None = None, installed=None):
     """Split a trailing send command first, then look for an app route.
 
     Returns (app_name, message, should_send, kind). app_name is None when there is no route;
@@ -222,7 +357,7 @@ def route_from_transcript(text: str, app_names=(), send_word: str | None = None)
     if should_send:
         # "check the logs and send it" -> drop the joining "and" before the send word.
         body = re.sub(r"(?:[\s,;:]+|\A)and[\s,]*\Z", "", body, flags=re.I).rstrip(" ,;:-–—")
-    app, msg, kind = parse_app_route(body, app_names)
+    app, msg, kind = parse_app_route(body, app_names, installed=installed)
     if app is None:
         return None, text, should_send, None
     return app, msg, should_send, kind
@@ -259,6 +394,59 @@ def find_running_app(app_name: str):
         if a.localizedName() and _norm_name(a.localizedName()) == want and a.processIdentifier() != os.getpid():
             return a
     return None
+
+
+def is_regular_gui_app(app) -> bool:
+    """True when app is a live, non-Voicebar, Dock-style GUI app. Accessory apps are rejected."""
+    if app is None:
+        return False
+    try:
+        if app.isTerminated():
+            return False
+    except Exception:
+        pass
+    try:
+        if app.processIdentifier() == os.getpid():
+            return False
+    except Exception:
+        return False
+    try:
+        policy = app.activationPolicy()
+    except Exception:
+        return True
+    try:
+        return int(policy) == ACTIVATION_POLICY_REGULAR
+    except Exception:
+        return True
+
+
+def launch_installed_app(app_name: str, installed=None) -> bool:
+    """Launch an installed macOS app by bundle path or name. Never uses a shell. Never raises."""
+    if not app_name:
+        return False
+    path = installed_app_path(app_name, installed=installed)
+    cmd = [OPEN_BIN, path] if path else [OPEN_BIN, "-a", str(app_name)]
+    dlog(f"launching app {_q(app_name)} via {cmd}")
+    try:
+        r = subprocess.run(cmd, check=False, timeout=15, capture_output=True)
+        if r.returncode:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip()[:160]
+            dlog(f"launch failed for {_q(app_name)}: rc={r.returncode} {err}")
+            return False
+        return True
+    except Exception as e:
+        dlog(f"launch failed for {_q(app_name)}: {e!r}")
+        return False
+
+
+def wait_for_running_app(app_name: str, timeout: float = LAUNCH_WAIT_S):
+    """Poll until find_running_app(app_name) succeeds or timeout expires."""
+    deadline = time.monotonic() + timeout
+    app = find_running_app(app_name)
+    while app is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+        app = find_running_app(app_name)
+    return app
 
 
 class _MainRunner(NSObject):
@@ -490,6 +678,7 @@ class Voicebar(rumps.App):
         self.rec_started = 0.0
         self.capped = False                     # auto-stopped at MAX_RECORD_SECONDS; ignore repeats until release
         self.hands_free = False                 # continuous hands-free dictation mode
+        self.clip_hands_free = False            # True if the current/last clip started in Hands-free
         self.hotkey_held = False                # True while Right Option is physically held
         self.heard_speech = False               # True once current clip has speech above SPEECH_RMS
         self.last_speech_t = 0.0
@@ -570,7 +759,7 @@ class Voicebar(rumps.App):
         if self.panel is None:
             return
         front = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if front and front.processIdentifier() != os.getpid():
+        if is_regular_gui_app(front):
             self.prev_app = front
         self.panel.makeKeyAndOrderFront_(None)
         NSApp.activateIgnoringOtherApps_(True)
@@ -609,7 +798,7 @@ class Voicebar(rumps.App):
         if self.b_hf is not None:
             self.b_hf.setTitle_("Hands-free: On" if self.hands_free else "Hands-free: Off")
         front = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if front and front.processIdentifier() != os.getpid():
+        if is_regular_gui_app(front):
             self.prev_app = front
         note = permission_note()
         if note and self.stream is None and not self.busy:
@@ -736,10 +925,13 @@ class Voicebar(rumps.App):
             if self.stt is None:
                 self.status = "Still loading the speech model…"
                 return
-            if front and front.processIdentifier() != os.getpid():
+            if is_regular_gui_app(front):
                 self.target_app = front
-            else:
+            elif is_regular_gui_app(self.prev_app):
                 self.target_app = self.prev_app
+            else:
+                self.target_app = None
+            self.clip_hands_free = bool(self.hands_free)
             try:
                 with self.frames_lock:
                     self.frames = []
@@ -803,7 +995,8 @@ class Voicebar(rumps.App):
         a = self._audio()
         peak = float(np.max(np.abs(a))) if len(a) else 0.0
         dlog(f"stop(): {self._stop_reason or 'stop requested'}; clip={len(a) / RATE:.2f}s peak={peak:.4f} "
-             f"heard_speech={self.heard_speech} hands_free={self.hands_free}")
+             f"heard_speech={self.heard_speech} hands_free={self.hands_free} "
+             f"clip_hands_free={self.clip_hands_free}")
         threading.Thread(target=self._finish_and_handle, args=(stream,), daemon=True).start()
 
     def _finish_and_handle(self, stream):
@@ -851,7 +1044,8 @@ class Voicebar(rumps.App):
     def _handle_inner(self, audio):
         rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
         peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
-        dlog(f"handle: audio={len(audio) / RATE:.2f}s rms={rms:.4f} peak={peak:.4f} hands_free={self.hands_free}")
+        dlog(f"handle: audio={len(audio) / RATE:.2f}s rms={rms:.4f} peak={peak:.4f} "
+             f"hands_free={self.hands_free} clip_hands_free={self.clip_hands_free}")
         if len(audio) < RATE * 0.25:
             self.status = "Didn't catch anything. Hold Right Option and speak."
             dlog("skipped: clip shorter than 0.25s")
@@ -871,60 +1065,98 @@ class Voicebar(rumps.App):
             dlog("skipped: empty transcript")
             return
         # Spoken app routing: "tell Claude ...", "send a message to Grok Bot ... and send it", "switch to Claude".
+        # Hands-free clip flag is captured at start(): turning Hands-free off before _handle()
+        # must not drop the Hands-free target / AX guards.
+        hands_free_clip = bool(self.clip_hands_free or self.hands_free)
         route_app, route_body, route_send, route_kind = None, "", False, None
+        installed = []
         if getattr(C, "APP_ROUTING", True):
             try:
                 names = [str(a.localizedName()) for a in running_gui_apps() if a.localizedName()]
             except Exception:
                 names = []
+            try:
+                installed = discover_installed_apps()
+            except Exception:
+                installed = []
             route_app, route_body, route_send, route_kind = route_from_transcript(
-                text, names, getattr(C, "SEND_WORD", None))
+                text, names, getattr(C, "SEND_WORD", None), installed=installed)
         routed = route_app is not None
+        launched = False
         if routed:
             target = find_running_app(route_app)
             dlog(f"routed: app={route_app} pid={target.processIdentifier() if target is not None else None} "
                  f"body={_q(route_body)} should_send={route_send} kind={route_kind}")
             if target is None or target.processIdentifier() == os.getpid():
-                # Never launch apps and never fall back to typing into whatever is in front.
-                self.status = f"{route_app} is not running."
-                self.did = f"Didn't route to {route_app}: it is not running. Nothing was typed."
-                dlog(f"skipped: routed app {route_app} is not running; nothing typed")
-                return
+                path = installed_app_path(route_app, installed=installed)
+                alias_known = _norm_name(route_app) in {
+                    _norm_name(v) for v in (getattr(C, "APP_ALIASES", {}) or {}).values()
+                }
+                if path or alias_known:
+                    dlog(f"routed app {route_app} is not running; launching"
+                         + (f" from {path}" if path else " by name"))
+                    if launch_installed_app(route_app, installed=installed):
+                        launched = True
+                        target = wait_for_running_app(route_app)
+                if target is None or target.processIdentifier() == os.getpid():
+                    # Never fall back to typing into whatever is in front.
+                    if path or alias_known:
+                        self.status = f"Couldn't open {route_app}."
+                        self.did = f"Didn't route to {route_app}: launch failed. Nothing was typed."
+                        dlog(f"skipped: routed app {route_app} failed to launch; nothing typed")
+                    else:
+                        self.status = f"Couldn't find {route_app}."
+                        self.did = f"Didn't route to {route_app}: it is not installed. Nothing was typed."
+                        dlog(f"skipped: routed app {route_app} is not installed; nothing typed")
+                    return
         else:
             target = self.target_app
-        if self.hands_free and not routed:
+        if hands_free_clip and not routed:
             # In Hands-free, start() runs when the mode is switched on (often while
             # Voicebar itself is in front) or right after the previous utterance, so
             # target_app can be stale by the time the user clicks into the app they
-            # want. Type into whichever non-Voicebar app is frontmost now.
+            # want. Type into whichever regular non-Voicebar app is frontmost now.
+            # clip_hands_free stays true even if the UI already set hands_free=False.
             front = frontmost_app()
-            if front is not None and front.processIdentifier() != os.getpid() and not front.isTerminated():
+            if is_regular_gui_app(front):
                 target = front
             else:
-                # Voicebar itself is in front: use the last other app that was frontmost.
+                # Voicebar itself (or an accessory app) is in front: use the last regular app.
                 for cand in (self.prev_app, self.target_app):
-                    if cand is not None and cand.processIdentifier() != os.getpid() and not cand.isTerminated():
+                    if is_regular_gui_app(cand):
                         target = cand
                         break
         if not routed and (target is None or target.isTerminated()):
             front = frontmost_app()
-            if front and front.processIdentifier() != os.getpid():
+            if is_regular_gui_app(front):
                 target = front
         if target is None or target.processIdentifier() == os.getpid():
             self.status = "Click a text field in another app first."
             dlog("skipped: no target app other than Voicebar")
             return
+        if not is_regular_gui_app(target):
+            name = target.localizedName() or "the target app"
+            try:
+                policy = target.activationPolicy()
+            except Exception:
+                policy = None
+            self.status = f"Didn't type: {name} isn't a regular app with a text field."
+            self.did = f"Skipped typing into {name}: accessory or non-editor app."
+            dlog(f"skipped: target {name} pid={target.processIdentifier()} "
+                 f"activationPolicy={policy} is not a regular GUI app; nothing typed")
+            return
         if not self._is_front(target):
             dlog(f"activating target {target.localizedName()}")
             on_main(lambda: target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
-            deadline = time.monotonic() + (SWITCH_WAIT_S if routed else FOCUS_WAIT_S)
+            deadline = time.monotonic() + (LAUNCH_WAIT_S if launched else (SWITCH_WAIT_S if routed else FOCUS_WAIT_S))
             while not self._is_front(target) and time.monotonic() < deadline:
                 time.sleep(0.05)
         if routed and self._is_front(target):
             time.sleep(SWITCH_SETTLE_S)         # let the newly frontmost app's text field get ready
         name = target.localizedName() or "the target app"
         pid = target.processIdentifier()
-        dlog(f"target app={_q(name)} pid={pid} front={self._is_front(target)}")
+        dlog(f"target app={_q(name)} pid={pid} front={self._is_front(target)} "
+             f"hands_free_clip={hands_free_clip} routed={routed} launched={launched}")
         if not self._is_front(target):
             # Don't type blindly: the text could land in a terminal, password field, etc.
             self.status = f"Didn't type: {name} didn't come to the front. Click its text field and dictate again."
@@ -932,15 +1164,17 @@ class Voicebar(rumps.App):
             dlog("skipped: focus check failed")
             return
         if routed and not route_body:
-            # "switch to Claude", or "send a message to Grok Bot and send it" with no message:
-            # just bring the app forward; never press Enter on an empty routed message.
-            self.status = f"Switched to {name}."
-            self.did = f"Switched to {name}"
+            # "switch to Claude" / "open Clock": bring the app forward; never press Enter
+            # on an empty routed message.
+            verb = "Opened" if launched else "Switched to"
+            self.status = f"{verb} {name}."
+            self.did = f"{verb} {name}"
             self.heard = ""
-            dlog(f"action: switched to {name} (pid={pid}); no message body, nothing typed"
-                 + (" (send command ignored)" if route_send else ""))
+            dlog(f"action: {verb.lower()} {name} (pid={pid}); no message body, nothing typed"
+                 + (" (send command ignored)" if route_send else "")
+                 + (" (launched)" if launched else ""))
             return
-        if self.hands_free or routed:
+        if hands_free_clip or routed:
             info = focused_element_info(pid)
             dlog(f"focused element: role={info['role']} subrole={info['subrole']} editable={info['editable']} "
                  f"value_settable={info['value_settable']} error={info['error']}")
@@ -950,6 +1184,8 @@ class Voicebar(rumps.App):
                 self.did = f"Didn't type into {name}: focused element {role} is not a text field."
                 dlog(f"skipped: focused element {role} is not a text field; transcript kept in Voicebar window")
                 return
+        elif not hands_free_clip and not routed:
+            dlog("AX text-field guard not applied (hold-to-talk clip)")
         if routed:
             body, should_send = route_body, route_send
         else:
@@ -964,7 +1200,8 @@ class Voicebar(rumps.App):
         self.status = "Typing…"
         if body:
             type_text(body)
-            dlog(f"action: typed {len(body)} chars into {name} (pid={pid})")
+            dlog(f"action: typed {len(body)} chars into {name} (pid={pid}) "
+                 f"hands_free_clip={hands_free_clip} routed={routed}")
         if should_send:
             if body:
                 time.sleep(0.03)
