@@ -2,7 +2,8 @@
 
 - Anywhere: hold Right Option, speak, let go. The transcript is typed into the app you were using.
 - Window in front: press Space to start, Space again to stop.
-Everything runs on this Mac: MLX Whisper for speech, Quartz for typing. No cloud, no model call.
+- Fast local Mac commands run with no model. Unmatched assistant requests go to Grok Bot or Claude.
+Everything runs on this Mac: MLX Whisper for speech, Quartz for typing. No cloud, no local LLM.
 """
 import os
 
@@ -37,6 +38,8 @@ from ApplicationServices import (AXIsProcessTrusted, AXUIElementCopyAttributeVal
 from Foundation import NSThread
 from pynput import keyboard
 
+import actions
+import brain
 import config as C
 
 RATE = 16000
@@ -730,6 +733,81 @@ def type_text(text: str) -> None:
         time.sleep(0.002)
 
 
+# Spoken feedback: Hands-free must not recapture Voicebar's own `say` audio.
+_SPEAKING = False
+_SPEAK_LOCK = threading.Lock()
+
+
+def is_speaking() -> bool:
+    return bool(_SPEAKING)
+
+
+def speak_feedback(text: str) -> None:
+    """Speak a short status line. Blocks until `say` finishes so Hands-free cannot hear it."""
+    global _SPEAKING
+    if not text or not getattr(C, "SPEAK_FEEDBACK", True):
+        return
+    with _SPEAK_LOCK:
+        _SPEAKING = True
+        try:
+            dlog(f"speak: {_q(text)}")
+            actions.say(text)
+        except Exception as e:
+            dlog(f"speak failed: {e!r}")
+        finally:
+            _SPEAKING = False
+
+
+def text_field_focused(info: dict) -> bool:
+    """True when dictation should go into the focused element.
+
+    Unknown Accessibility state prefers dictation so ordinary typing is not stolen.
+    A clearly non-text role (including Music/Chrome AXGroup with no editable value)
+    returns False so the smart router can escalate instead of failing silently.
+    """
+    if not info:
+        return True
+    if info.get("role") is None:
+        return True
+    return focus_allows_typing(info)
+
+
+def resolve_known_app(spoken: str, app_names=(), installed=None) -> str | None:
+    """Map a spoken app name through aliases, installed apps, and running names."""
+    if not spoken:
+        return None
+    want = _norm_name(spoken)
+    want = re.sub(r"\s+app(?:lication)?$", "", want).strip()
+    for candidate, real in route_candidates(app_names, installed=installed):
+        if candidate == want or candidate == "apple " + want:
+            return real
+    return None
+
+
+def resolve_escalate_app(app_names=(), installed=None) -> str | None:
+    """Pick ESCALATE_APP if installed/running, otherwise the Claude fallback."""
+    primary = str(getattr(C, "ESCALATE_APP", "Grok Bot") or "Grok Bot")
+    fallback = str(getattr(C, "ESCALATE_FALLBACK_APP", "Claude") or "Claude")
+    names = [_norm_name(n) for n in (app_names or ()) if n]
+    aliases = {_norm_name(v) for v in (getattr(C, "APP_ALIASES", {}) or {}).values()}
+
+    def available(name: str) -> bool:
+        if find_running_app(name) is not None:
+            return True
+        if installed_app_path(name, installed=installed):
+            return True
+        return _norm_name(name) in names
+
+    for name in (primary, fallback):
+        if name and available(name):
+            return name
+    # Discovery can be empty in tests / first launch; still try the configured aliases.
+    for name in (primary, fallback):
+        if name and _norm_name(name) in aliases:
+            return name
+    return None
+
+
 def press_enter() -> None:
     """Press Return in the frontmost app via Quartz (with cleared modifier flags)."""
     if not AXIsProcessTrusted():
@@ -889,12 +967,20 @@ class Voicebar(rumps.App):
         elif self.stream is not None and now - self.rec_started > MAX_RECORD_SECONDS:
             self._stop_reason = f"{MAX_RECORD_SECONDS}s limit"
             with self.state_lock:
-                self.capped = True
+                # Hold-to-talk stays capped until key-up so a stuck hotkey cannot restart.
+                # Hands-free must be allowed to listen again after this clip is handled.
+                self.capped = not self.hands_free
             self.stop()
             if self.busy:
                 self.status = f"Stopped after {MAX_RECORD_SECONDS}s limit. Transcribing…"
         if (self.hands_free and self.stream is None and not self.busy
+                and not is_speaking()
                 and self.stt is not None and now >= self.cooldown_until):
+            if self.capped:
+                # Hands-free has no key-up to clear the 120s cap; re-arm the next utterance.
+                with self.state_lock:
+                    self.capped = False
+                dlog("Hands-free: cleared record cap so listening can resume")
             self.start()
         if self.b_hf is not None:
             self.b_hf.setTitle_("Hands-free: On" if self.hands_free else "Hands-free: Off")
@@ -1004,6 +1090,8 @@ class Voicebar(rumps.App):
                 self.capped = False
             self.cooldown_until = 0.0
             self.start()
+            if self.stream is None:
+                dlog("Hands-free on but recording did not start; _tick will retry when idle")
         else:
             if self.stream is not None and not self.heard_speech:
                 self.stop_quiet()
@@ -1018,10 +1106,23 @@ class Voicebar(rumps.App):
         # so waiting for the main thread while holding it could deadlock.
         front = frontmost_app()
         with self.state_lock:
-            if self.stream is not None or self.busy or self.capped:
+            if is_speaking():
+                dlog("start() skipped: spoken feedback still playing")
                 return
+            if self.stream is not None:
+                dlog("start() skipped: already recording")
+                return
+            if self.busy:
+                dlog("start() skipped: still handling the previous clip")
+                return
+            if self.capped and not self.hands_free:
+                dlog("start() skipped: record cap until hotkey release")
+                return
+            if self.capped and self.hands_free:
+                self.capped = False
             if self.stt is None:
                 self.status = "Still loading the speech model…"
+                dlog("start() skipped: speech model still loading")
                 return
             if is_regular_gui_app(front):
                 self.target_app = front
@@ -1045,9 +1146,10 @@ class Voicebar(rumps.App):
                 stream.start()
                 self.stream = stream
                 self.rec_started = time.monotonic()
-            except Exception:
+            except Exception as e:
                 self.stream = None
                 self.status = "No microphone. Pick one in System Settings → Sound → Input."
+                dlog(f"start() failed: microphone error {e!r}")
                 return
             msg = ("Hands-free: speak anytime…" if self.hands_free
                    else ("Listening… release to type" if self.hotkey_held
@@ -1104,13 +1206,19 @@ class Voicebar(rumps.App):
 
     def _finish_and_handle(self, stream):
         try:
-            time.sleep(TAIL_GRACE_S)
-        finally:
             try:
-                stream.stop(); stream.close()
-            except Exception:
-                pass
-        self._handle(self._audio())
+                time.sleep(TAIL_GRACE_S)
+            finally:
+                try:
+                    stream.stop(); stream.close()
+                except Exception:
+                    pass
+            self._handle(self._audio())
+        except Exception:
+            dlog("exception in _finish_and_handle: " + traceback.format_exc())
+            self.status = "Something went wrong."
+            with self.state_lock:
+                self.busy = False
 
     def _key_down(self, key):
         if key == C.HOTKEY:
@@ -1138,6 +1246,7 @@ class Voicebar(rumps.App):
             self.status = "Something went wrong."
             self.did = repr(e)[:120]
             dlog("exception in _handle: " + traceback.format_exc())
+            speak_feedback("Something went wrong.")
         finally:
             dlog(f"result: status={_q(self.status)} did={_q(self.did)}")
             self.cooldown_until = time.monotonic() + 0.4
@@ -1179,20 +1288,33 @@ class Voicebar(rumps.App):
         # must not drop the Hands-free target / AX guards.
         hands_free_clip = bool(self.clip_hands_free or self.hands_free)
         route_app, route_body, route_send, route_kind = None, "", False, None
-        installed = []
+        try:
+            names = [str(a.localizedName()) for a in running_gui_apps() if a.localizedName()]
+        except Exception:
+            names = []
+        try:
+            installed = discover_installed_apps()
+        except Exception:
+            installed = []
         if getattr(C, "APP_ROUTING", True):
-            try:
-                names = [str(a.localizedName()) for a in running_gui_apps() if a.localizedName()]
-            except Exception:
-                names = []
-            try:
-                installed = discover_installed_apps()
-            except Exception:
-                installed = []
             route_app, route_body, route_send, route_kind = route_from_transcript(
                 text, names, getattr(C, "SEND_WORD", None), installed=installed)
         routed = route_app is not None
         launched = False
+        if routed:
+            dlog(f"brain decision: app route app={route_app} kind={route_kind} body={_q(route_body)}")
+        elif getattr(C, "SMART_ROUTER", True):
+            local = brain.rules(text)
+            if local and local.get("action") == "quit_app":
+                resolved = resolve_known_app(local.get("app", ""), names, installed=installed)
+                if resolved:
+                    local = dict(local, app=resolved)
+                else:
+                    dlog(f"local quit ignored: {_q(local.get('app'))} is not a known app")
+                    local = None
+            if local:
+                self._run_local_action(local, text)
+                return
         if routed:
             target = find_running_app(route_app)
             dlog(f"routed: app={route_app} pid={target.processIdentifier() if target is not None else None} "
@@ -1214,10 +1336,12 @@ class Voicebar(rumps.App):
                         self.status = f"Couldn't open {route_app}."
                         self.did = f"Didn't route to {route_app}: launch failed. Nothing was typed."
                         dlog(f"skipped: routed app {route_app} failed to launch; nothing typed")
+                        speak_feedback(f"I couldn't open {route_app}.")
                     else:
                         self.status = f"Couldn't find {route_app}."
                         self.did = f"Didn't route to {route_app}: it is not installed. Nothing was typed."
                         dlog(f"skipped: routed app {route_app} is not installed; nothing typed")
+                        speak_feedback(f"I couldn't find {route_app}.")
                     return
         else:
             target = self.target_app
@@ -1241,8 +1365,13 @@ class Voicebar(rumps.App):
             if is_regular_gui_app(front):
                 target = front
         if target is None or target.processIdentifier() == os.getpid():
+            if getattr(C, "SMART_ROUTER", True) and not routed:
+                dlog("brain decision: no dictation target; escalating")
+                self._escalate_request(text, names, installed)
+                return
             self.status = "Click a text field in another app first."
             dlog("skipped: no target app other than Voicebar")
+            speak_feedback("Click a text field first.")
             return
         if not is_regular_gui_app(target):
             name = target.localizedName() or "the target app"
@@ -1250,10 +1379,15 @@ class Voicebar(rumps.App):
                 policy = target.activationPolicy()
             except Exception:
                 policy = None
-            self.status = f"Didn't type: {name} isn't a regular app with a text field."
-            self.did = f"Skipped typing into {name}: accessory or non-editor app."
             dlog(f"skipped: target {name} pid={target.processIdentifier()} "
                  f"activationPolicy={policy} is not a regular GUI app; nothing typed")
+            if getattr(C, "SMART_ROUTER", True) and not routed:
+                dlog("brain decision: accessory target; escalating instead of typing")
+                self._escalate_request(text, names, installed)
+                return
+            self.status = f"Didn't type: {name} isn't a regular app with a text field."
+            self.did = f"Skipped typing into {name}: accessory or non-editor app."
+            speak_feedback("I didn't type that.")
             return
         if not self._is_front(target):
             dlog(f"activating target {target.localizedName()}")
@@ -1272,6 +1406,7 @@ class Voicebar(rumps.App):
             self.status = f"Didn't type: {name} didn't come to the front. Click its text field and dictate again."
             self.did = "Focus check failed, so nothing was typed."
             dlog("skipped: focus check failed")
+            speak_feedback(f"{name} didn't come to the front.")
             return
         if routed and not route_body:
             # "switch to Claude" / "open Clock": bring the app forward; never press Enter
@@ -1283,19 +1418,30 @@ class Voicebar(rumps.App):
             dlog(f"action: {verb.lower()} {name} (pid={pid}); no message body, nothing typed"
                  + (" (send command ignored)" if route_send else "")
                  + (" (launched)" if launched else ""))
+            speak_feedback(f"{verb} {name}.")
+            return
+        info = focused_element_info(pid)
+        dlog(f"focused element: role={info['role']} subrole={info['subrole']} editable={info['editable']} "
+             f"value_settable={info['value_settable']} error={info['error']}")
+        focused_text = text_field_focused(info)
+        if (getattr(C, "SMART_ROUTER", True) and not routed
+                and (brain.looks_like_assistant_request(text) or not focused_text)):
+            reason = ("assistant request" if brain.looks_like_assistant_request(text)
+                      else f"no text field ({info.get('role')})")
+            dlog(f"brain decision: escalate ({reason})")
+            self._escalate_request(text, names, installed)
             return
         if hands_free_clip or routed:
-            info = focused_element_info(pid)
-            dlog(f"focused element: role={info['role']} subrole={info['subrole']} editable={info['editable']} "
-                 f"value_settable={info['value_settable']} error={info['error']}")
             if not focus_allows_typing(info):
                 role = info["role"]
                 self.status = f"Click a text field first (focused: {role})"
                 self.did = f"Didn't type into {name}: focused element {role} is not a text field."
                 dlog(f"skipped: focused element {role} is not a text field; transcript kept in Voicebar window")
+                speak_feedback("Click a text field first.")
                 return
         elif not hands_free_clip and not routed:
             dlog("AX text-field guard not applied (hold-to-talk clip)")
+        dlog("brain decision: dictation")
         if routed:
             body, should_send = route_body, route_send
         else:
@@ -1306,6 +1452,7 @@ class Voicebar(rumps.App):
             self.status = f"Didn't type: {'/'.join(held)} was held down. Release it and dictate again."
             self.did = "Modifier key held, so nothing was typed (avoids accidental shortcuts)."
             dlog(f"skipped: modifier guard, {held} still held after {MODIFIER_WAIT_S}s")
+            speak_feedback("A modifier key was held, so I didn't type.")
             return
         self.status = "Typing…"
         if body:
@@ -1332,6 +1479,143 @@ class Voicebar(rumps.App):
         else:
             self.did = f"Typed into {name}"
         self.status = "Done. Hold Right Option to dictate again."
+        if routed:
+            speak_feedback(f"Sent to {name}." if should_send else f"Typed into {name}.")
+
+    def _run_local_action(self, plan: dict, heard: str) -> None:
+        dlog(f"brain decision: local rule action={plan.get('action')} plan={plan!r}")
+        try:
+            result = actions.run(plan, heard)
+        except Exception as e:
+            self.status = "That command failed."
+            self.did = repr(e)[:120]
+            dlog("local action failed: " + traceback.format_exc())
+            speak_feedback("That command failed.")
+            return
+        self.status = result or "Done."
+        self.did = result or ""
+        self.heard = heard
+        dlog(f"local action result: {_q(result)}")
+        if result == "Cancelled":
+            speak_feedback("Okay, I won't.")
+        elif result and (result.startswith("Blocked") or "failed" in result.lower()
+                         or result.startswith("Unknown") or result.startswith("Unhandled")
+                         or result.startswith("Refusing")):
+            speak_feedback("I couldn't do that.")
+        else:
+            speak_feedback(self._spoken_for_action(plan, result))
+
+    @staticmethod
+    def _spoken_for_action(plan: dict, result: str) -> str:
+        a = plan.get("action")
+        if a == "quit_app":
+            return f"Closed {plan.get('app')}."
+        if a == "open_url":
+            return "Opening that page."
+        if a == "search":
+            return f"Searching {plan.get('site', 'google')}."
+        if a == "volume":
+            return result + "."
+        if a == "scroll":
+            return f"Scrolled {plan.get('dir')}."
+        if a == "key":
+            return f"Pressed {plan.get('key')}."
+        return (result or "Done.")[:80]
+
+    def _escalate_request(self, text: str, names, installed) -> None:
+        """Type an unmatched request into Grok Bot or Claude. Enter only on 'send it' / AUTO_SEND."""
+        body, should_send = split_send_command(text, getattr(C, "SEND_WORD", None))
+        if should_send:
+            body = re.sub(r"(?:[\s,;:]+|\A)and[\s,]*\Z", "", body, flags=re.I).rstrip(" ,;:-–—")
+        if getattr(C, "ESCALATE_AUTO_SEND", False):
+            should_send = True
+        app_name = resolve_escalate_app(names, installed=installed)
+        dlog(f"brain decision: escalation app={app_name} send={should_send} body={_q(body)}")
+        if not app_name:
+            self.status = "Couldn't find Grok Bot or Claude."
+            self.did = "Escalation failed: neither Grok Bot nor Claude is installed."
+            dlog("skipped: escalation target missing")
+            speak_feedback("I couldn't find Grok Bot or Claude.")
+            return
+        target = find_running_app(app_name)
+        launched = False
+        if target is None or target.processIdentifier() == os.getpid():
+            path = installed_app_path(app_name, installed=installed)
+            alias_known = _norm_name(app_name) in {
+                _norm_name(v) for v in (getattr(C, "APP_ALIASES", {}) or {}).values()
+            }
+            if path or alias_known:
+                dlog(f"escalation app {app_name} is not running; launching")
+                if launch_installed_app(app_name, installed=installed):
+                    launched = True
+                    target = wait_for_running_app(app_name)
+            if target is None or target.processIdentifier() == os.getpid():
+                self.status = f"Couldn't open {app_name}."
+                self.did = f"Escalation failed: {app_name} did not launch. Nothing was typed."
+                dlog(f"skipped: escalation app {app_name} failed to launch")
+                speak_feedback(f"I couldn't open {app_name}.")
+                return
+        if not is_regular_gui_app(target):
+            self.status = f"Didn't escalate: {app_name} isn't a regular app."
+            self.did = "Escalation skipped: target is not a regular GUI app."
+            speak_feedback("I couldn't reach the assistant app.")
+            return
+        if not self._is_front(target):
+            dlog(f"activating escalation target {target.localizedName()}")
+            on_main(lambda: target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps))
+            deadline = time.monotonic() + (LAUNCH_WAIT_S if launched else SWITCH_WAIT_S)
+            while not self._is_front(target) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        if self._is_front(target):
+            time.sleep(SWITCH_SETTLE_S)
+        name = target.localizedName() or app_name
+        pid = target.processIdentifier()
+        if not self._is_front(target):
+            self.status = f"Didn't type: {name} didn't come to the front."
+            self.did = "Escalation focus check failed, so nothing was typed."
+            dlog("skipped: escalation focus check failed")
+            speak_feedback(f"{name} didn't come to the front.")
+            return
+        info = focused_element_info(pid)
+        dlog(f"escalation focused element: role={info['role']} subrole={info['subrole']} "
+             f"editable={info['editable']} value_settable={info['value_settable']} error={info['error']}")
+        if not focus_allows_typing(info):
+            self.status = f"Click a text field in {name} first (focused: {info['role']})"
+            self.did = f"Didn't escalate into {name}: focused element {info['role']} is not a text field."
+            dlog("skipped: escalation target has no text field")
+            speak_feedback(f"Click the text field in {name}.")
+            return
+        held = wait_modifiers_released()
+        if held:
+            self.status = f"Didn't type: {'/'.join(held)} was held down."
+            self.did = "Modifier key held, so the request was not typed."
+            dlog(f"skipped escalation: modifier guard, {held} still held")
+            speak_feedback("A modifier key was held, so I didn't type.")
+            return
+        self.status = f"Asking {name}…"
+        if body:
+            type_text(body)
+            dlog(f"action: escalated {len(body)} chars into {name} (pid={pid}); auto_enter={should_send}")
+        if should_send:
+            if body:
+                time.sleep(0.03)
+            held = wait_modifiers_released()
+            if held:
+                self.did = f"Typed into {name}; didn't press Enter because {'/'.join(held)} was held down"
+                self.status = "Typed, but not sent."
+                dlog("skipped escalation Enter: modifier guard")
+                speak_feedback(f"Typed into {name}, but not sent.")
+                return
+            press_enter()
+            dlog(f"action: pressed Enter in {name} after escalation")
+            self.did = f"Escalated and sent to {name}"
+            self.status = f"Sent to {name}."
+            speak_feedback(f"Sent to {name}.")
+        else:
+            self.did = f"Escalated to {name}. Say send it to send."
+            self.status = f"Asked {name}. Say “send it” to send."
+            speak_feedback(f"Asking {name}.")
+        self.heard = body or text
 
 
 def single_instance():
