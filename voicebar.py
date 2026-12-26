@@ -344,6 +344,10 @@ def route_candidates(app_names=(), installed=None) -> list[tuple[str, str]]:
     for n in app_names or ():
         if n and str(n).strip():
             pairs.setdefault(_norm_name(n), str(n))
+    # "Apple Music" should still hit the Music app even when only the bundle name was discovered.
+    for spoken, real in list(pairs.items()):
+        if spoken and not spoken.startswith("apple "):
+            pairs.setdefault("apple " + spoken, real)
     return sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0]))
 
 
@@ -429,6 +433,17 @@ def parse_app_route(text: str, app_names=(), installed=None):
     m = re.match(rf"^{_LEADIN}{_MSG_VERBS}\s+{app_re}(?:{_SEP}(?P<msg>.*)|(?P<end>[\s.!?]*))$", t, re.I)
     if m:
         return which(m), _clean_body(m.group("msg") or ""), "message"
+
+    # 4) say|send|write|type|paste <message> to|in|into <app>
+    #    App must resolve to a known candidate so "say hi to mom" stays dictation.
+    m = re.match(
+        rf"^{_LEADIN}(?:say|send|write|type|paste)\s+(?P<msg>.+?)\s+(?:to|in|into)\s+"
+        rf"{app_re}[\s.!?]*$",
+        t, re.I)
+    if m:
+        msg = _clean_body(m.group("msg") or "")
+        if msg:
+            return which(m), msg, "message"
 
     return None, text, None
 

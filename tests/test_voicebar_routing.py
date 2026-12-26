@@ -163,6 +163,55 @@ class ParseAppRouteTests(unittest.TestCase):
         app, msg, kind = V.parse_app_route("open the Pages app", (), installed=installed)
         self.assertEqual((app, msg, kind), ("Pages", "", "switch"))
 
+    def test_open_apple_music_aliases(self):
+        self.assertEqual(self.parse("Open Apple Music"), ("Music", "", "switch"))
+        self.assertEqual(self.parse("Open Apple Music app"), ("Music", "", "switch"))
+        self.assertEqual(self.parse("Open Apple Music app."), ("Music", "", "switch"))
+        installed = [{"name": "Music", "spoken": ["Music"], "path": "/System/Applications/Music.app"}]
+        app, msg, kind = V.parse_app_route("Open Apple Music", (), installed=installed)
+        self.assertEqual((app, msg, kind), ("Music", "", "switch"))
+
+    def test_common_apple_and_office_aliases(self):
+        cases = [
+            ("open apple notes", "Notes"),
+            ("open apple mail", "Mail"),
+            ("open apple maps", "Maps"),
+            ("open apple tv", "TV"),
+            ("open apple books", "Books"),
+            ("open apple podcasts", "Podcasts"),
+            ("open settings", "System Settings"),
+            ("open system preferences", "System Settings"),
+            ("open word", "Microsoft Word"),
+            ("open excel", "Microsoft Excel"),
+            ("open powerpoint", "Microsoft PowerPoint"),
+            ("open chrome", "Google Chrome"),
+        ]
+        for text, expected in cases:
+            app, msg, kind = self.parse(text)
+            self.assertEqual((app, msg, kind), (expected, "", "switch"), text)
+
+    def test_say_message_to_app_word_order(self):
+        self.assertEqual(self.parse("Say hi to Claude"), ("Claude", "hi", "message"))
+        app, msg, send, kind = V.route_from_transcript(
+            "Say hi to Claude, send it", self.names, "send it", installed=[]
+        )
+        self.assertEqual((app, msg, send, kind), ("Claude", "hi", True, "message"))
+        self.assertEqual(self.parse("Send good morning to Claude"), ("Claude", "good morning", "message"))
+        self.assertEqual(self.parse("Write hello in Notes"), ("Notes", "hello", "message"))
+        self.assertEqual(self.parse("type hello into Claude"), ("Claude", "hello", "message"))
+
+    def test_say_message_to_person_stays_dictation(self):
+        for text in (
+            "Say hi to mom",
+            "Say hi to mom, send it",
+            "Send good morning to the team",
+            "Write hello in the notebook",
+        ):
+            body, send = V.split_send_command(text, "send it")
+            app, msg, kind = self.parse(body if send else text)
+            self.assertIsNone(app, text)
+            self.assertEqual(kind, None, text)
+
 
 class DiscoveryAndLaunchTests(unittest.TestCase):
     def test_discovers_clock_calculator_and_nested_apps(self):

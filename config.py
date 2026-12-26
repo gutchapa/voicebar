@@ -61,6 +61,20 @@ APP_ALIASES = {
     "system settings": "System Settings",
     "system preferences": "System Settings",
     "settings": "System Settings",
+    "music": "Music",
+    "apple music": "Music",
+    "apple notes": "Notes",
+    "apple mail": "Mail",
+    "maps": "Maps",
+    "apple maps": "Maps",
+    "tv": "TV",
+    "apple tv": "TV",
+    "books": "Books",
+    "apple books": "Books",
+    "podcasts": "Podcasts",
+    "apple podcasts": "Podcasts",
+    "powerpoint": "Microsoft PowerPoint",
+    "microsoft powerpoint": "Microsoft PowerPoint",
 }
 
 STT_REPO = "mlx-community/whisper-large-v3-turbo"
