@@ -32,6 +32,7 @@ LIVE_OPEN_CLOCK = (
     "Hello, can you open the clock app? Papa, you talk to AI, isn't you want to "
     "talk to your daughter? So mean So mean"
 )
+TELEFONMIERS_LOOP = ", ".join(["Telefonmiers"] * 45)
 
 
 def _write_app(root: Path, stem: str, display: str | None = None) -> Path:
@@ -75,6 +76,27 @@ class ParseAppRouteTests(unittest.TestCase):
 
     def test_hello_can_you_open_the_clock_app(self):
         self.assertEqual(self.parse("Hello, can you open the clock app?"), ("Clock", "", "switch"))
+
+    def test_app_wrapper_before_name(self):
+        self.assertEqual(self.parse("Hello, can you open the app clock?"), ("Clock", "", "switch"))
+        self.assertEqual(self.parse("open the app clock"), ("Clock", "", "switch"))
+        self.assertEqual(self.parse("open app clock"), ("Clock", "", "switch"))
+        self.assertEqual(self.parse("Can you open the application clock?"), ("Clock", "", "switch"))
+        app, msg, send, kind = V.route_from_transcript(
+            "tell the app claude hi, send it", self.names, "send it", installed=[]
+        )
+        self.assertEqual((app, msg, send, kind), ("Claude", "hi", True, "message"))
+
+    def test_app_wrapper_before_name_does_not_steal_dictation(self):
+        for text in (
+            "open the app I downloaded yesterday",
+            "the app clock is useful",
+            "please open the app and wait",
+        ):
+            app, body, kind = self.parse(text)
+            self.assertIsNone(app, text)
+            self.assertEqual(kind, None, text)
+            self.assertEqual(body, text)
 
     def test_please_tell_claude_hi_send_it(self):
         app, msg, send, kind = V.route_from_transcript(
@@ -336,6 +358,62 @@ class HandleRoutingTests(unittest.TestCase):
         launch.assert_called()
         self.assertEqual(self.typed, [])
         self.assertIn("Couldn't open Pages", vb.status)
+
+
+class HallucinationGuardTests(unittest.TestCase):
+    def test_telefonmiers_loop_is_detected(self):
+        reason = V.hallucination_reason(TELEFONMIERS_LOOP, duration_s=2.91)
+        self.assertIsNotNone(reason)
+        self.assertGreater(len(TELEFONMIERS_LOOP), 600)
+
+    def test_legitimate_dictation_is_kept(self):
+        samples = [
+            "please write this into the editor",
+            "no no no that is not what I meant",
+            "very very good, send it",
+            "Hello, can you open the clock app?",
+            "I think I think we should ship this today",
+        ]
+        for text in samples:
+            self.assertIsNone(V.hallucination_reason(text, duration_s=2.91), text)
+
+    def test_implausible_chars_per_second_is_detected(self):
+        text = "abcdefghij" * 20  # 200 chars in 2.0s = 100 chars/s
+        reason = V.hallucination_reason(text, duration_s=2.0)
+        self.assertIsNotNone(reason)
+        self.assertIn("chars/s", reason)
+
+    def test_short_clip_does_not_use_chars_per_second(self):
+        # Mocked handle tests use 0.4s audio with ordinary sentences.
+        self.assertIsNone(V.hallucination_reason("please write this into the editor", duration_s=0.4))
+
+    def test_stt_decode_options_are_offline_anti_hallucination(self):
+        kw = V.stt_decode_options()
+        self.assertFalse(kw["condition_on_previous_text"])
+        self.assertEqual(kw["compression_ratio_threshold"], 2.2)
+        self.assertEqual(kw["no_speech_threshold"], 0.6)
+        self.assertEqual(kw["logprob_threshold"], -1.0)
+        self.assertEqual(kw["path_or_hf_repo"], C.STT_MODEL)
+        src = Path(V.__file__).read_text()
+        self.assertIn("condition_on_previous_text", src)
+        self.assertIn("compression_ratio_threshold", src)
+        self.assertIn('os.environ.setdefault("HF_HUB_OFFLINE", "1")', src)
+
+    def test_handle_skips_typing_telefonmiers_loop(self):
+        grok = FakeApp("Grok Bot", 99, policy=0)
+        NSWorkspace.sharedWorkspace()._front = grok
+        NSWorkspace.sharedWorkspace()._apps = [grok]
+        typed = []
+        vb = _vb(TELEFONMIERS_LOOP, hands_free=True, clip_hands_free=True, target=grok, prev=grok)
+        with mock.patch.object(V, "type_text", side_effect=lambda t: typed.append(t)), \
+             mock.patch.object(V, "running_gui_apps", return_value=[grok]), \
+             mock.patch.object(V, "frontmost_app", return_value=grok), \
+             mock.patch.object(V, "discover_installed_apps", return_value=[]), \
+             mock.patch.object(V.time, "sleep", return_value=None):
+            vb._handle_inner(_speech_audio(2.91))
+        self.assertEqual(typed, [])
+        self.assertIn("hallucinated", vb.did.lower())
+        self.assertIn("Didn't catch anything", vb.status)
 
 
 class OfflineConstraintTests(unittest.TestCase):

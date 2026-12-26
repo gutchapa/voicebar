@@ -12,12 +12,14 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import fcntl
+import gzip
 import traceback
 import plistlib
 import re
 import subprocess
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +61,84 @@ def clean_transcript(text: str) -> str:
     t = NOISE_TAGS.sub(" ", text or "")
     t = " ".join(t.split())
     return t if any(ch.isalnum() for ch in t) else ""
+
+
+# Whisper repetition / hallucination guard. Thresholds are high enough to keep
+# ordinary dictation ("no no no", "very very good") while catching loops such as
+# the same token repeated dozens of times.
+HALLUCINATION_MIN_UNIGRAM_REPEATS = 8
+HALLUCINATION_MIN_NGRAM_REPEATS = 6
+HALLUCINATION_MAX_CHARS_PER_SEC = 40.0
+HALLUCINATION_MIN_CPS_DURATION_S = 1.0
+HALLUCINATION_COMPRESSION_RATIO = 2.4
+
+
+def _transcript_tokens(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z0-9']+", (text or "").lower())
+
+
+def _max_consecutive_ngram_repeats(tokens: list[str], n: int) -> int:
+    if n < 1 or len(tokens) < n:
+        return 0
+    best = 1
+    i = 0
+    limit = len(tokens) - n
+    while i <= limit:
+        gram = tuple(tokens[i:i + n])
+        count = 1
+        j = i + n
+        while j + n <= len(tokens) and tuple(tokens[j:j + n]) == gram:
+            count += 1
+            j += n
+        if count > best:
+            best = count
+        i += 1
+    return best
+
+
+def hallucination_reason(text: str, duration_s: float | None = None) -> str | None:
+    """Return a short reason if text looks like a Whisper repetition loop, else None."""
+    t = " ".join((text or "").split())
+    if not t:
+        return None
+    tokens = _transcript_tokens(t)
+    if tokens:
+        uni = _max_consecutive_ngram_repeats(tokens, 1)
+        if uni >= HALLUCINATION_MIN_UNIGRAM_REPEATS:
+            return f"repeated word x{uni}"
+        for n in (2, 3, 4):
+            repeats = _max_consecutive_ngram_repeats(tokens, n)
+            if repeats >= HALLUCINATION_MIN_NGRAM_REPEATS:
+                return f"repeated {n}-gram x{repeats}"
+        if len(tokens) >= 12:
+            word, count = Counter(tokens).most_common(1)[0]
+            if count >= HALLUCINATION_MIN_UNIGRAM_REPEATS and count / len(tokens) >= 0.5:
+                return f"dominant repeated token {word!r} x{count}"
+    if duration_s is not None and duration_s >= HALLUCINATION_MIN_CPS_DURATION_S:
+        cps = len(t) / float(duration_s)
+        if cps > HALLUCINATION_MAX_CHARS_PER_SEC:
+            return f"implausible {cps:.1f} chars/s over {duration_s:.2f}s"
+    raw = t.encode("utf-8")
+    if len(raw) >= 40 and len(tokens) >= 12:
+        ratio = len(raw) / max(1, len(gzip.compress(raw)))
+        if ratio > HALLUCINATION_COMPRESSION_RATIO:
+            return f"compression ratio {ratio:.2f}"
+    return None
+
+
+def stt_decode_options() -> dict:
+    """mlx_whisper.transcribe kwargs that stay offline and reduce repetition loops."""
+    kw = {
+        "path_or_hf_repo": C.STT_MODEL,
+        "language": C.LANGUAGE,
+        "condition_on_previous_text": False,
+        "compression_ratio_threshold": 2.2,
+        "logprob_threshold": -1.0,
+        "no_speech_threshold": 0.6,
+    }
+    if getattr(C, "INITIAL_PROMPT", None):
+        kw["initial_prompt"] = C.INITIAL_PROMPT
+    return kw
 
 
 # ---- testing log ----------------------------------------------------------------
@@ -315,7 +395,11 @@ def parse_app_route(text: str, app_names=(), installed=None):
     if not cands:
         return None, text, None
     names = "|".join(f"(?P<a{i}>{_name_pattern(s)})" for i, (s, _) in enumerate(cands))
-    app_re = rf"(?:the\s+|this\s+|my\s+)?(?P<app>{names})(?:\s+(?P<wrapper>app|application))?"
+    # Optional "the"/"app" wrappers on either side: "the clock app", "the app clock", "app clock".
+    app_re = (rf"(?:(?:the|this|my)\s+)?"
+              rf"(?:(?P<wrapper_before>app|application)\s+)?"
+              rf"(?P<app>{names})"
+              rf"(?:\s+(?P<wrapper_after>app|application))?")
 
     def which(m):
         for i, (_, real) in enumerate(cands):
@@ -326,8 +410,10 @@ def parse_app_route(text: str, app_names=(), installed=None):
     # 1) switch / open / launch / start / go to / focus <app>
     #    Trailing chatter is allowed only for a finished command (see _switch_tail_ok).
     m = re.match(rf"^{_LEADIN}{_SWITCH_VERBS}\s+{app_re}(?P<tail>.*)$", t, re.I)
-    if m and _switch_tail_ok(m.group("tail") or "", bool(m.group("wrapper"))):
-        return which(m), "", "switch"
+    if m:
+        had_wrapper = bool(m.group("wrapper_before") or m.group("wrapper_after"))
+        if _switch_tail_ok(m.group("tail") or "", had_wrapper):
+            return which(m), "", "switch"
 
     # 2) tell / ask / message <app> [to|that] <message>
     #    Trailing speech stays in the message; do not strip it.
@@ -824,10 +910,7 @@ class Voicebar(rumps.App):
             dlog("speech model failed to load: " + traceback.format_exc())
 
     def _transcribe_raw(self, audio):
-        kw = {"path_or_hf_repo": C.STT_MODEL, "language": C.LANGUAGE, "condition_on_previous_text": False}
-        if getattr(C, "INITIAL_PROMPT", None):
-            kw["initial_prompt"] = C.INITIAL_PROMPT
-        return self.stt.transcribe(normalize_audio(audio), **kw)["text"].strip()
+        return self.stt.transcribe(normalize_audio(audio), **stt_decode_options())["text"].strip()
 
     def _transcribe(self, audio):
         with self.lock:
@@ -978,6 +1061,11 @@ class Voicebar(rumps.App):
                         break
                     done = len(a)
                     t = clean_transcript(self._transcribe_raw(a))
+                    duration_s = len(a) / RATE
+                    reason = hallucination_reason(t, duration_s)
+                    if reason:
+                        dlog(f"live preview skipped: hallucination {reason} text={_q(t)}")
+                        t = ""
                     if self.stream is not None:
                         self.heard = t
                 except Exception:
@@ -1063,6 +1151,13 @@ class Voicebar(rumps.App):
         if not text:
             self.status = "Didn't catch anything. Hold Right Option and speak."
             dlog("skipped: empty transcript")
+            return
+        duration_s = len(audio) / RATE
+        reason = hallucination_reason(text, duration_s)
+        if reason:
+            self.status = "Didn't catch anything. Hold Right Option and speak."
+            self.did = "Skipped a repeated or hallucinated transcript. Nothing was typed."
+            dlog(f"skipped: hallucination {reason} duration={duration_s:.2f}s text={_q(text)}")
             return
         # Spoken app routing: "tell Claude ...", "send a message to Grok Bot ... and send it", "switch to Claude".
         # Hands-free clip flag is captured at start(): turning Hands-free off before _handle()
