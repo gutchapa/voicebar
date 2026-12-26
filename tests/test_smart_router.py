@@ -30,6 +30,7 @@ C.DEBUG_LOG = False
 C.SMART_ROUTER = True
 C.SPEAK_FEEDBACK = True
 C.ESCALATE_AUTO_SEND = False
+C.LOCAL_LLM_ENABLED = False
 
 
 def _speech_audio(seconds=0.4):
@@ -97,17 +98,24 @@ class LocalRuleTests(unittest.TestCase):
         self.assertFalse(brain.looks_like_assistant_request("please write this into the editor"))
         self.assertFalse(brain.looks_like_assistant_request("open the notes I wrote today"))
 
-    def test_plan_never_calls_an_llm(self):
-        self.assertTrue(brain.llm_disabled())
-        self.assertFalse(hasattr(brain, "llm"))
-        self.assertFalse(hasattr(brain, "_ensure_llm"))
+    def test_plan_stays_rules_only_and_classify_is_loopback(self):
         planned = brain.plan("Install YouTube Music")
         self.assertEqual(planned["action"], "escalate")
         src = Path(brain.__file__).read_text()
-        self.assertNotIn("subprocess", src)
-        self.assertNotIn("requests", src)
-        self.assertNotIn("/v1/chat/completions", src)
-        self.assertNotIn("Popen", src)
+        self.assertIn("/v1/chat/completions", src)
+        self.assertIn("127.0.0.1", src)
+        self.assertNotIn("0.0.0.0", src)
+        self.assertNotIn("shell=True", src)
+        argv = brain.llama_server_argv("/tmp/llama-server")
+        self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(argv[argv.index("--port") + 1], str(C.LLM_PORT))
+        self.assertIn("-c", argv)
+        self.assertIn(argv[argv.index("-c") + 1], ("1024", "2048"))
+        self.assertEqual(argv[argv.index("-np") + 1], "1")
+        self.assertEqual(argv[argv.index("-ngl") + 1], "99")
+        self.assertIn("--jinja", argv)
+        self.assertIn("--chat-template-kwargs", argv)
+        self.assertIn('{"enable_thinking":false}', argv)
 
 
 class UrlAndAppleScriptHardeningTests(unittest.TestCase):
@@ -150,8 +158,8 @@ class UrlAndAppleScriptHardeningTests(unittest.TestCase):
         self.assertNotIn("keystroke", src)
         voicebar_src = Path(V.__file__).read_text()
         self.assertNotIn("shell=True", voicebar_src)
-        self.assertNotIn("brain.llm", voicebar_src)
-        self.assertNotIn("llama-server", voicebar_src)
+        self.assertIn("brain.classify", voicebar_src)
+        self.assertIn("brain.shutdown_llm", voicebar_src)
 
     def test_risky_and_quit_need_confirmation(self):
         self.assertTrue(actions.needs_confirmation("quit Music", "quit_app"))
@@ -305,26 +313,24 @@ class EscalationHandleTests(unittest.TestCase):
         self.assertFalse(self.grok.activated)
         self.assertTrue(any("Volume" in s for s in self.spoken))
 
-    def test_no_llama_server_is_spawned_during_escalation(self):
+    def test_local_llm_disabled_does_not_spawn_during_escalation(self):
         vb = _vb("Install YouTube Music", clip_hands_free=True, target=self.music, prev=self.music)
 
         def fake_focus(pid):
             front = NSWorkspace.sharedWorkspace().frontmostApplication()
             return AX_TEXT if front is self.grok else AX_GROUP
 
-        with mock.patch.object(V, "focused_element_info", side_effect=fake_focus), \
+        with mock.patch.object(C, "LOCAL_LLM_ENABLED", False), \
+             mock.patch.object(V, "focused_element_info", side_effect=fake_focus), \
              mock.patch.object(V, "running_gui_apps", return_value=[self.music, self.grok]), \
              mock.patch.object(V, "frontmost_app", side_effect=lambda: NSWorkspace.sharedWorkspace().frontmostApplication()), \
              mock.patch.object(V, "find_running_app", side_effect=lambda name: {
                  "Grok Bot": self.grok, "Music": self.music,
              }.get(name)), \
-             mock.patch.object(V.subprocess, "Popen") as popen, \
-             mock.patch.object(subprocess, "Popen") as popen2:
+             mock.patch.object(brain.subprocess, "Popen") as popen:
             vb._handle_inner(_speech_audio())
-        for mocked in (popen, popen2):
-            for call in mocked.call_args_list:
-                cmd = call[0][0] if call[0] else call.kwargs.get("args")
-                self.assertNotIn("llama-server", str(cmd))
+        popen.assert_not_called()
+        self.assertEqual(self.typed, ["Install YouTube Music"])
 
 
 class SpokenFeedbackAndHandsFreeTests(unittest.TestCase):
@@ -408,17 +414,21 @@ class SpokenFeedbackAndHandsFreeTests(unittest.TestCase):
 
 
 class OfflineAndLifecycleTests(unittest.TestCase):
-    def test_offline_flags_and_no_local_llm_config(self):
+    def test_offline_flags_and_local_llm_config(self):
         self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
         self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
         src = Path(C.__file__).read_text()
         self.assertIn("DEBUG_LOG = True", src)
         self.assertIn("SMART_ROUTER = True", src)
+        self.assertIn("LOCAL_LLM_ENABLED = True", src)
+        self.assertIn("LLM_PORT = 8093", src)
+        self.assertIn("Qwen3.5-0.8B-Q4_K_M.gguf", src)
+        self.assertIn("LLM_IDLE_UNLOAD_S = 300", src)
         self.assertIn('ESCALATE_APP = "Grok Bot"', src)
         self.assertIn("ESCALATE_AUTO_SEND = False", src)
         self.assertIn("SPEAK_FEEDBACK = True", src)
-        self.assertNotIn("LLM_PORT", src)
-        self.assertNotIn("LLM_GGUF", src)
+        self.assertEqual(brain.LLM_HOST, "127.0.0.1")
+        self.assertTrue(str(C.LLM_GGUF).endswith("Qwen3.5-0.8B-Q4_K_M.gguf"))
 
     def test_setup_does_not_require_llama_server(self):
         src = Path(ROOT / "setup.sh").read_text()
@@ -426,12 +436,19 @@ class OfflineAndLifecycleTests(unittest.TestCase):
         self.assertNotIn("gguf", src.lower())
         self.assertNotIn("ollama", src.lower())
 
-    def test_brain_has_no_idle_unloader_or_server_process(self):
-        self.assertFalse(hasattr(brain, "idle_unloader"))
-        self.assertFalse(hasattr(brain, "_proc"))
+    def test_brain_has_idle_unloader_and_clean_teardown(self):
+        self.assertTrue(hasattr(brain, "idle_unloader"))
+        self.assertTrue(hasattr(brain, "shutdown_llm"))
+        self.assertTrue(hasattr(brain, "_proc"))
         src = Path(V.__file__).read_text()
-        self.assertNotIn("LLM_PORT", src)
+        self.assertIn("brain.shutdown_llm", src)
+        self.assertIn("atexit.register", src)
         self.assertIn("is_speaking()", src)
+        brain_src = Path(brain.__file__).read_text()
+        self.assertIn("stdout=subprocess.DEVNULL", brain_src)
+        self.assertIn("stderr=subprocess.DEVNULL", brain_src)
+        self.assertIn("proc.terminate()", brain_src)
+        self.assertIn("proc.kill()", brain_src)
 
 
 if __name__ == "__main__":

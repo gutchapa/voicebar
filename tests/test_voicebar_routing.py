@@ -27,6 +27,7 @@ import voicebar as V  # noqa: E402
 
 V._VOICEBAR_TEST_STUBS = True
 C.DEBUG_LOG = False
+C.LOCAL_LLM_ENABLED = False
 
 
 LIVE_OPEN_CLOCK = (

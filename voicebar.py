@@ -2,8 +2,11 @@
 
 - Anywhere: hold Right Option, speak, let go. The transcript is typed into the app you were using.
 - Window in front: press Space to start, Space again to stop.
-- Fast local Mac commands run with no model. Unmatched assistant requests go to Grok Bot or Claude.
-Everything runs on this Mac: MLX Whisper for speech, Quartz for typing. No cloud, no local LLM.
+- Fast local Mac commands run with no model. When those miss, a tiny offline Qwen
+  intent router classifies the utterance before dictation. Unmatched assistant
+  requests go to Grok Bot or Claude.
+Everything runs on this Mac: MLX Whisper for speech, Quartz for typing, llama-server
+on 127.0.0.1 only. No cloud.
 """
 import os
 
@@ -12,6 +15,7 @@ import os
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
+import atexit
 import fcntl
 import gzip
 import traceback
@@ -885,6 +889,10 @@ class Voicebar(rumps.App):
     def restart(self):
         """Quit this copy, then open a fresh one from the menu bar."""
         dlog("restart requested from menu")
+        try:
+            brain.shutdown_llm()
+        except Exception as e:
+            dlog(f"llm shutdown on restart failed: {e!r}")
         pid = os.getpid()
         # Relaunch Voicebar.app itself so macOS keeps attributing Microphone,
         # Accessibility and Input Monitoring to Voicebar (not Python.app).
@@ -1301,6 +1309,7 @@ class Voicebar(rumps.App):
                 text, names, getattr(C, "SEND_WORD", None), installed=installed)
         routed = route_app is not None
         launched = False
+        llm_dictate = False
         if routed:
             dlog(f"brain decision: app route app={route_app} kind={route_kind} body={_q(route_body)}")
         elif getattr(C, "SMART_ROUTER", True):
@@ -1315,6 +1324,15 @@ class Voicebar(rumps.App):
             if local:
                 self._run_local_action(local, text)
                 return
+            llm_result = self._classify_with_local_llm(text, names, installed)
+            if llm_result == "handled":
+                return
+            if isinstance(llm_result, tuple):
+                route_app, route_body, route_send, route_kind = llm_result
+                routed = route_app is not None
+                dlog(f"brain decision: llm route app={route_app} kind={route_kind} body={_q(route_body)}")
+            elif llm_result == "dictate":
+                llm_dictate = True
         if routed:
             target = find_running_app(route_app)
             dlog(f"routed: app={route_app} pid={target.processIdentifier() if target is not None else None} "
@@ -1424,7 +1442,11 @@ class Voicebar(rumps.App):
         dlog(f"focused element: role={info['role']} subrole={info['subrole']} editable={info['editable']} "
              f"value_settable={info['value_settable']} error={info['error']}")
         focused_text = text_field_focused(info)
-        if (getattr(C, "SMART_ROUTER", True) and not routed
+        if llm_dictate and not focused_text:
+            dlog("brain decision: llm chose dictate but no text field is focused; escalating")
+            self._escalate_request(text, names, installed)
+            return
+        if (getattr(C, "SMART_ROUTER", True) and not routed and not llm_dictate
                 and (brain.looks_like_assistant_request(text) or not focused_text)):
             reason = ("assistant request" if brain.looks_like_assistant_request(text)
                       else f"no text field ({info.get('role')})")
@@ -1617,6 +1639,119 @@ class Voicebar(rumps.App):
             speak_feedback(f"Asking {name}.")
         self.heard = body or text
 
+    def _llm_context(self):
+        """Frontmost app name and whether a text field is focused, for the 0.8B router."""
+        front = frontmost_app()
+        app = front if is_regular_gui_app(front) else None
+        if app is None:
+            for cand in (self.prev_app, self.target_app):
+                if is_regular_gui_app(cand):
+                    app = cand
+                    break
+        name = ""
+        focused = False
+        if app is not None:
+            try:
+                name = str(app.localizedName() or "")
+            except Exception:
+                name = ""
+            try:
+                info = focused_element_info(app.processIdentifier())
+                focused = text_field_focused(info)
+            except Exception:
+                focused = False
+        return name, focused
+
+    def _classify_with_local_llm(self, text: str, names, installed):
+        """Run the local Qwen router after deterministic rules miss.
+
+        Returns "handled" if the utterance was fully executed, "dictate" to type
+        into the focused field, a route tuple, or None to keep the previous path.
+        """
+        if not getattr(C, "LOCAL_LLM_ENABLED", False) or brain.llm_disabled():
+            dlog("llm fallback: LOCAL_LLM_ENABLED=False")
+            return None
+        body, send_from_speech = split_send_command(text, getattr(C, "SEND_WORD", None))
+        if send_from_speech:
+            body = re.sub(r"(?:[\s,;:]+|\A)and[\s,]*\Z", "", body, flags=re.I).rstrip(" ,;:-–—")
+        classify_text = body if send_from_speech and body else text
+        app_name, focused = self._llm_context()
+        dlog(f"llm context: focused={focused} frontmost={_q(app_name)} text={_q(classify_text)}")
+        plan = brain.classify(
+            classify_text, text_field_focused=focused, frontmost_app=app_name
+        )
+        call = brain.last_llm_call()
+        dlog(
+            f"llm call: action={call.get('action')} latency_ms={call.get('latency_ms')} "
+            f"fallback={call.get('fallback')!r}"
+        )
+        if not plan:
+            dlog(f"llm fallback: {call.get('fallback') or 'no plan'}; using rule/escalation path")
+            return None
+        action = plan.get("action")
+        dlog(f"brain decision: llm action={action} plan={plan!r}")
+        if action == "open_app":
+            resolved = resolve_known_app(plan.get("app", ""), names, installed=installed)
+            if not resolved:
+                spoken = plan.get("app") or "that app"
+                self.status = f"Couldn't find {spoken}."
+                self.did = f"Didn't open {spoken}: it is not a known app. Nothing was typed."
+                speak_feedback(f"I couldn't find {spoken}.")
+                return "handled"
+            return (resolved, "", False, "switch")
+        if action == "route_app":
+            resolved = resolve_known_app(plan.get("app", ""), names, installed=installed)
+            if not resolved:
+                spoken = plan.get("app") or "that app"
+                self.status = f"Couldn't find {spoken}."
+                self.did = f"Didn't route to {spoken}: it is not a known app. Nothing was typed."
+                speak_feedback(f"I couldn't find {spoken}.")
+                return "handled"
+            msg = plan.get("text") or ""
+            send = bool(plan.get("send")) or send_from_speech
+            return (resolved, msg, send, "message" if msg else "switch")
+        if action in ("quit_app", "open_url", "search", "key", "scroll", "volume"):
+            local = dict(plan)
+            if action == "quit_app":
+                resolved = resolve_known_app(local.get("app", ""), names, installed=installed)
+                if resolved:
+                    local["app"] = resolved
+                else:
+                    dlog(f"llm quit ignored: {_q(local.get('app'))} is not a known app")
+                    return None
+            self._run_local_action(local, text)
+            return "handled"
+        if action == "escalate":
+            self._escalate_request(text, names, installed)
+            return "handled"
+        if action == "answer":
+            reply = (plan.get("text") or "").strip() or "Okay."
+            self.status = reply
+            self.did = reply
+            speak_feedback(reply)
+            return "handled"
+        if action == "ignore":
+            reason = plan.get("reason") or "ignored"
+            self.status = "Ignored."
+            self.did = f"Ignored: {reason}"
+            dlog(f"llm ignore: {reason}")
+            return "handled"
+        if action == "dictate":
+            if not focused:
+                dlog("llm chose dictate with no text field focused")
+                self._escalate_request(text, names, installed)
+                return "handled"
+            return "dictate"
+        dlog(f"llm fallback: unhandled action {action!r}")
+        return None
+
+
+def shutdown_local_llm() -> None:
+    try:
+        brain.shutdown_llm()
+    except Exception:
+        pass
+
 
 def single_instance():
     """One Voicebar only: a second launch exits instead of spawning another copy."""
@@ -1638,4 +1773,6 @@ if __name__ == "__main__":
     _lock = single_instance()
     if _lock is None:
         raise SystemExit(0)
+    atexit.register(shutdown_local_llm)
     Voicebar().run()
+    shutdown_local_llm()
