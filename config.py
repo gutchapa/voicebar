@@ -107,9 +107,18 @@ def _resolve_stt_model(repo: str = STT_REPO) -> str:
 
 STT_MODEL = _resolve_stt_model()
 
-# Lightweight smart router: deterministic local Mac actions, then escalate unmatched
-# assistant requests to Grok Bot / Claude. No local LLM is loaded or spawned.
+# Lightweight smart router: deterministic local Mac actions first. When those miss,
+# a tiny offline Qwen3.5-0.8B model classifies intent before dictation. Unmatched
+# assistant requests still escalate to Grok Bot / Claude.
 SMART_ROUTER = True
+LOCAL_LLM_ENABLED = True                          # False disables llama-server spawn and classify()
+LLM_GGUF = HOME / "models" / "Qwen3.5-0.8B-Q4_K_M.gguf"
+LLM_PORT = 8093                                   # llama-server bound to 127.0.0.1 only
+LLM_CTX = 2048                                    # lean context; 1024 also works
+LLM_IDLE_UNLOAD_S = 300                           # free the ~600 MB model after idle
+LLM_TIMEOUT_S = 12                                # classify() HTTP timeout
+LLM_START_TIMEOUT_S = 45                          # first lazy load of the GGUF
+LLM_LAZY_START = True                             # start llama-server on first classify()
 ESCALATE_APP = "Grok Bot"                         # typed into this app when local rules miss
 ESCALATE_FALLBACK_APP = "Claude"                  # used if ESCALATE_APP is not installed/running
 ESCALATE_AUTO_SEND = False                        # press Enter after escalation only if True or user said "send it"
