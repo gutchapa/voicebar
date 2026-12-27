@@ -107,8 +107,12 @@ def _resolve_stt_model(repo: str = STT_REPO) -> str:
 
 STT_MODEL = _resolve_stt_model()
 
-LLM_GGUF = HOME / "models" / "Qwen3.5-0.8B-Q4_K_M.gguf"
-LLM_PORT = 8093
-LLM_IDLE_UNLOAD_S = 300                           # free the model after 5 idle minutes
+# Lightweight smart router: deterministic local Mac actions, then escalate unmatched
+# assistant requests to Grok Bot / Claude. No local LLM is loaded or spawned.
+SMART_ROUTER = True
+ESCALATE_APP = "Grok Bot"                         # typed into this app when local rules miss
+ESCALATE_FALLBACK_APP = "Claude"                  # used if ESCALATE_APP is not installed/running
+ESCALATE_AUTO_SEND = False                        # press Enter after escalation only if True or user said "send it"
+SPEAK_FEEDBACK = True                             # brief `say` for actions, escalations, and blocked commands
 
 VOICE = None                                      # e.g. "Samantha"; None = system voice

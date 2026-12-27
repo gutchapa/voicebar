@@ -1,17 +1,13 @@
-"""Turn what was heard into one action. Rules first; the 0.8B model only when rules miss."""
-import json
+"""Deterministic local command rules. No local model process and no network."""
+from __future__ import annotations
+
 import re
-import shutil
-import subprocess
-import time
-from pathlib import Path
+from urllib.parse import urlparse
 
-import requests
-
-import config as C
-
-ACTIONS = ["open_app", "quit_app", "open_url", "search", "type", "key", "scroll",
-           "volume", "answer", "unknown"]
+ACTIONS = [
+    "open_app", "quit_app", "open_url", "search", "key", "scroll",
+    "volume", "dictate", "route_app", "escalate", "answer", "unknown",
+]
 
 SITES = {
     "youtube": "https://www.youtube.com/results?search_query={}",
@@ -21,119 +17,145 @@ SITES = {
     "wikipedia": "https://en.wikipedia.org/w/index.php?search={}",
 }
 
+# Conservative patterns so ordinary dictation is not stolen. App open/switch stays in
+# parse_app_route(); these cover the extra zero-RAM Mac actions.
 RULES = [
-    (r"^(?:go to|open)\s+(?P<url>[\w-]+\.(?:com|in|org|net|io|dev|co\.in)\S*)$", "open_url"),
-    (r"^(?:open|launch|start)\s+(?P<app>[\w .&-]+?)(?:\s+app)?$", "open_app"),
-    (r"^(?:quit|close)\s+(?P<app>[\w .&-]+?)(?:\s+app)?$", "quit_app"),
+    (r"^(?:go to|open|visit)\s+(?P<url>(?:https?://)?[\w.-]+\.(?:com|in|org|net|io|dev|co\.in|app)\S*)$", "open_url"),
+    (r"^(?:quit|close)\s+(?:the\s+)?(?P<app>[\w .&'-]+?)(?:\s+app(?:lication)?)?$", "quit_app"),
     (r"^(?:search|find|look up)\s+(?P<site>youtube|google|maps|amazon|wikipedia)\s+for\s+(?P<q>.+)$", "search"),
     (r"^(?:search|find|look up)\s+(?P<q>.+?)\s+on\s+(?P<site>youtube|google|maps|amazon|wikipedia)$", "search"),
-    (r"^(?:search|google|look up)\s+(?:for\s+)?(?P<q>.+)$", "search"),
-    (r"^type\s+(?P<text>.+)$", "type"),
-    (r"^(?:press|hit)\s+(?P<key>enter|return|escape|tab|space|delete|up|down|left|right)$", "key"),
+    (r"^(?:google|search google for|search on google for)\s+(?P<q>.+)$", "search"),
+    (r"^(?:press|hit)\s+(?P<key>enter|return|escape|tab|space|delete|up|down|left|right|"
+     r"up arrow|down arrow|left arrow|right arrow)$", "key"),
     (r"^scroll\s+(?P<dir>up|down)$", "scroll"),
     (r"^(?:volume|turn (?:the )?volume)\s+(?P<dir>up|down|mute|off)$", "volume"),
+    (r"^(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|sound|audio))?$", "volume"),
 ]
 
-
 FILLER = re.compile(
-    r"^(?:(?:hey|hi|okay|ok|so|um+|uh+)[ ,]+)*"
+    r"^(?:(?:hey|hi|hello|okay|ok|so|um+|uh+|voicebar)[ ,]+)*"
     r"(?:(?:can|could|would|will) you (?:please )?|please |i want (?:you )?to |i'd like (?:you )?to )?",
-    re.I)
+    re.I,
+)
+
+# Strong assistant-request signals. Used only after fast rules miss. Bare "open …"
+# is omitted so dictation like "open the notes I wrote today" stays dictation when a
+# text field is focused.
+_ASSISTANT_REQUEST = re.compile(
+    r"^(?:"
+    r"install|download|uninstall|upgrade|"
+    r"check (?:my |the )?(?:calendar|email|e-mail|mail|schedule|inbox|messages)|"
+    r"fix (?:the |this |a |my )?(?:bug|error|issue|crash|problem)|"
+    r"draft |compose |"
+    r"write (?:an |a )?(?:email|e-mail|message to)|"
+    r"remind me |"
+    r"schedule |"
+    r"look up |google |"
+    r"search (?:youtube|google|maps|amazon|wikipedia|the web) |"
+    r"what(?:'s| is| are| was| were)\b|"
+    r"who(?:'s| is| are)\b|"
+    r"where(?:'s| is| are)\b|"
+    r"when(?:'s| is| are| will| does| do)\b|"
+    r"why(?:'s| is| are| do| does| did| would)\b|"
+    r"how (?:do|does|did|can|could|to|would|is|are|should)\b|"
+    r"tell me |show me |help me |"
+    r"explain |"
+    r"summarize |translate |"
+    r"create (?:a |an |the )|"
+    r"make (?:a |an |the )"
+    r")",
+    re.I,
+)
 
 
 def _clean(text: str) -> str:
-    t = re.sub(r"[.!?,]+$", "", text.strip()).strip()
+    t = re.sub(r"[.!?,]+$", "", (text or "").strip()).strip()
     t = FILLER.sub("", t)
     t = re.sub(r"\s+(?:please|for me|now)$", "", t, flags=re.I)
-    t = re.sub(r"^(open|launch|start|quit|close)\s+(?:the|my)\s+", r"\1 ", t, flags=re.I)
+    t = re.sub(r"^(open|launch|start|quit|close|visit|go to)\s+(?:the|my)\s+", r"\1 ", t, flags=re.I)
     return t.strip()
 
 
+def _normalize_key(name: str) -> str:
+    n = (name or "").lower().strip()
+    n = n.replace(" arrow", "")
+    return n
+
+
+def _normalize_volume(text: str, args: dict) -> dict:
+    t = text.lower()
+    if "unmute" in t:
+        args["dir"] = "up"
+        args["unmute"] = True
+    elif args.get("dir") in ("off",) or t.startswith("mute"):
+        args["dir"] = "mute"
+    return args
+
+
 def rules(text: str):
+    """Return a local action dict if text is a deterministic Mac command, else None."""
     t = _clean(text)
+    if not t:
+        return None
     for pat, action in RULES:
         m = re.match(pat, t, re.I)
-        if m:
-            args = {k: v for k, v in m.groupdict().items() if v}
-            if action == "search":
-                args["site"] = args.get("site", "google").lower()
-            return {"action": action, **args}
+        if not m:
+            continue
+        args = {k: v for k, v in m.groupdict().items() if v}
+        if action == "search":
+            args["site"] = args.get("site", "google").lower()
+            args["url"] = SITES.get(args["site"], SITES["google"])
+        elif action == "key":
+            args["key"] = _normalize_key(args.get("key", ""))
+        elif action == "volume":
+            args = _normalize_volume(t, args)
+        elif action == "open_url":
+            url = args.get("url", "")
+            if not url.lower().startswith(("http://", "https://")):
+                url = "https://" + url
+            if not is_safe_http_url(url):
+                return None
+            args["url"] = url
+        return {"action": action, **args}
     return None
 
 
-# ---- the small model, loaded only when needed --------------------------------------
-_proc, _last_used = None, 0.0
-
-SYSTEM = (
-    "You control a Mac. Reply with ONE JSON object choosing one action:\n"
-    'open_app {"app"}, quit_app {"app"}, open_url {"url"}, search {"site","q"} '
-    "(site: youtube/google/maps/amazon/wikipedia), type {\"text\"}, key {\"key\"}, "
-    'scroll {"dir": up|down}, volume {"dir": up|down|mute}, answer {"text"} for a short spoken '
-    'reply to a question, unknown {} if unsure. Example: {"action":"search","site":"youtube","q":"rain sounds"}'
-)
-
-SCHEMA = {"type": "object", "properties": {
-    "action": {"type": "string", "enum": ACTIONS},
-    "app": {"type": "string"}, "url": {"type": "string"}, "site": {"type": "string"},
-    "q": {"type": "string"}, "text": {"type": "string"}, "key": {"type": "string"},
-    "dir": {"type": "string"}}, "required": ["action"]}
-
-
-def _server_bin():
-    for p in [shutil.which("llama-server"),
-              str(Path.home() / "llama.cpp" / "build" / "bin" / "llama-server")]:
-        if p and Path(p).exists():
-            return p
-    raise RuntimeError("llama-server not found")
-
-
-def _ensure_llm():
-    global _proc
-    url = f"http://127.0.0.1:{C.LLM_PORT}"
-    if _proc is None or _proc.poll() is not None:
-        _proc = subprocess.Popen(
-            [_server_bin(), "-m", str(C.LLM_GGUF), "--port", str(C.LLM_PORT), "--host", "127.0.0.1",
-             "-c", "2048", "-ngl", "99", "--jinja", "--chat-template-kwargs", '{"enable_thinking":false}'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(60):
-            try:
-                if requests.get(url + "/health", timeout=1).ok:
-                    break
-            except Exception:
-                time.sleep(0.5)
-    return url
-
-
-def llm(text: str):
-    global _last_used
-    url = _ensure_llm()
-    _last_used = time.time()
-    r = requests.post(url + "/v1/chat/completions", timeout=30, json={
-        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}],
-        "temperature": 0, "max_tokens": 120,
-        "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": SCHEMA}}})
-    _last_used = time.time()
+def is_safe_http_url(url: str) -> bool:
+    """True only for http/https URLs with a host and no whitespace or quotes."""
+    if not url or any(ch in url for ch in ' \t\r\n"\'\\'):
+        return False
     try:
-        raw = r.json()["choices"][0]["message"]["content"]
-        out = json.loads(raw)
-    except Exception as e:
-        raw, out = f"{r.status_code} {r.text[:300]} {e!r}", {"action": "unknown"}
-    with open(C.HOME / "voicebar.log", "a") as f:       # local log, to see what the model said
-        f.write(f"{time.strftime('%H:%M:%S')} heard={text!r} model={raw!r}\n")
-    return out if out.get("action") in ACTIONS else {"action": "unknown"}
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if not parsed.netloc or parsed.netloc.startswith("."):
+        return False
+    return True
 
 
-def idle_unloader():
-    global _proc
-    while True:
-        time.sleep(30)
-        if _proc is not None and _proc.poll() is None and time.time() - _last_used > C.LLM_IDLE_UNLOAD_S:
-            _proc.terminate()
-            _proc = None
+def looks_like_assistant_request(text: str) -> bool:
+    """True when the utterance is clearly a command, request, or question for an assistant."""
+    raw = " ".join((text or "").split())
+    if not raw:
+        return False
+    if raw.rstrip().endswith("?"):
+        return True
+    t = _clean(raw)
+    return bool(_ASSISTANT_REQUEST.match(t))
 
 
 def plan(text: str) -> dict:
-    p = rules(text) or llm(text)
-    if p.get("action") == "search":
-        p["url"] = SITES.get(p.get("site", "google"), SITES["google"])
-    return p
+    """Rules only. Never loads a model and never returns a network call."""
+    p = rules(text)
+    if p:
+        return p
+    if looks_like_assistant_request(text):
+        return {"action": "escalate", "text": text}
+    return {"action": "unknown"}
+
+
+def llm_disabled() -> bool:
+    """Voicebar must not spawn or call a local LLM."""
+    return True
