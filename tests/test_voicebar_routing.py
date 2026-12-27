@@ -593,8 +593,8 @@ class OfflineConstraintTests(unittest.TestCase):
         self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
         self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
         src = Path(C.__file__).read_text()
-        self.assertIn("DEBUG_LOG = True", src)
-        self.assertNotIn("DEBUG_LOG = False", src.split("DEBUG_LOG = True", 1)[0])
+        self.assertIn("DEBUG_LOG = False", src)
+        self.assertNotIn("DEBUG_LOG = True", src)
 
 
 if __name__ == "__main__":

@@ -326,7 +326,7 @@ def _log(msg: str) -> None:
     if not getattr(C, "DEBUG_LOG", False):
         return
     try:
-        path = Path(getattr(C, "HOME", Path.home() / "projects" / "voicebar")) / "voicebar.log"
+        path = Path(getattr(C, "HOME", Path(__file__).resolve().parent)) / "voicebar.log"
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [llm] {msg}\n"
         fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
