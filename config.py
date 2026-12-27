@@ -21,8 +21,9 @@ NOISE_FLOOR_RMS = 0.003                           # clips quieter than this (RMS
 DEBUG_LOG = True                                  # testing log of speech, responses and actions in voicebar.log; set to False after testing
 
 # Spoken app routing: say e.g. "tell Claude ...", "send a message to Grok Bot ...", "switch to Claude".
-# Maps spoken names (lowercase) to macOS app names (localizedName). Any running regular GUI app
-# can also be addressed by its own name, so this list only needs aliases and common apps.
+# Maps spoken names (lowercase) to macOS app names (localizedName). Installed apps discovered on
+# disk and any running regular GUI app can also be addressed by their own names, so this list
+# only needs aliases, nicknames, and common Whisper mishearings.
 APP_ROUTING = True
 APP_ALIASES = {
     "claude": "Claude",
@@ -54,6 +55,26 @@ APP_ALIASES = {
     "vs code": "Code",
     "vscode": "Code",
     "visual studio code": "Code",
+    "clock": "Clock",
+    "calculator": "Calculator",
+    "calendar": "Calendar",
+    "system settings": "System Settings",
+    "system preferences": "System Settings",
+    "settings": "System Settings",
+    "music": "Music",
+    "apple music": "Music",
+    "apple notes": "Notes",
+    "apple mail": "Mail",
+    "maps": "Maps",
+    "apple maps": "Maps",
+    "tv": "TV",
+    "apple tv": "TV",
+    "books": "Books",
+    "apple books": "Books",
+    "podcasts": "Podcasts",
+    "apple podcasts": "Podcasts",
+    "powerpoint": "Microsoft PowerPoint",
+    "microsoft powerpoint": "Microsoft PowerPoint",
 }
 
 STT_REPO = "mlx-community/whisper-large-v3-turbo"
