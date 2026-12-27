@@ -11,7 +11,7 @@ from pynput import keyboard
 HOME = Path.home() / "projects" / "voicebar"
 HOTKEY = keyboard.Key.alt_r                       # hold Right Option to talk
 LANGUAGE = "en"                                   # set None to auto-detect
-INITIAL_PROMPT = "Grok, Grok Bot, Voicebar, Gutchapa, Basil AI, Bodhana, Learning Tree, MLX, Whisper, Cursor"
+INITIAL_PROMPT = "Grok, Grok Bot, Claude, Voicebar, Gutchapa, Basil AI, Bodhana, Learning Tree, MLX, Whisper, Cursor"
 SEND_WORD = "send it"                                # say at end to press Enter; set None to disable
 AUTO_STOP_SILENCE_S = 1.5                         # seconds of silence after speech before auto-stopping
 SPEECH_RMS = 0.015                                # mic RMS level treated as active speech (lower = more sensitive)
@@ -19,6 +19,42 @@ SPEECH_START_S = 0.25                             # audio above SPEECH_RMS neede
 PREROLL_S = 0.5                                   # Hands-free idle: keep only this much recent audio before speech starts
 NOISE_FLOOR_RMS = 0.003                           # clips quieter than this (RMS) are not boosted before Whisper
 DEBUG_LOG = True                                  # testing log of speech, responses and actions in voicebar.log; set to False after testing
+
+# Spoken app routing: say e.g. "tell Claude ...", "send a message to Grok Bot ...", "switch to Claude".
+# Maps spoken names (lowercase) to macOS app names (localizedName). Any running regular GUI app
+# can also be addressed by its own name, so this list only needs aliases and common apps.
+APP_ROUTING = True
+APP_ALIASES = {
+    "claude": "Claude",
+    "claude desktop": "Claude",
+    "grok bot": "Grok Bot",
+    "grokbot": "Grok Bot",
+    "grok": "Grok Bot",
+    "croc bot": "Grok Bot",       # common Whisper mishearing of "Grok Bot"
+    "cursor": "Cursor",
+    "notes": "Notes",
+    "slack": "Slack",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "terminal": "Terminal",
+    "messages": "Messages",
+    "imessage": "Messages",
+    "whatsapp": "WhatsApp",
+    "whats app": "WhatsApp",
+    "mail": "Mail",
+    "finder": "Finder",
+    "textedit": "TextEdit",
+    "text edit": "TextEdit",
+    "gemini": "Gemini",
+    "word": "Microsoft Word",
+    "microsoft word": "Microsoft Word",
+    "excel": "Microsoft Excel",
+    "microsoft excel": "Microsoft Excel",
+    "vs code": "Code",
+    "vscode": "Code",
+    "visual studio code": "Code",
+}
 
 STT_REPO = "mlx-community/whisper-large-v3-turbo"
 
