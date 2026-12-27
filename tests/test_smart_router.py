@@ -423,7 +423,7 @@ class OfflineAndLifecycleTests(unittest.TestCase):
         self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
         self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
         src = Path(C.__file__).read_text()
-        self.assertIn("DEBUG_LOG = True", src)
+        self.assertIn("DEBUG_LOG = False", src)
         self.assertIn("SMART_ROUTER = True", src)
         self.assertIn("LOCAL_LLM_ENABLED = True", src)
         self.assertIn("LLM_PORT = 8093", src)

@@ -1,7 +1,8 @@
 #!/bin/bash
-# One-time setup for Voicebar. Run: bash ~/projects/voicebar/setup.sh
-set -e
-cd "$(dirname "$0")"
+# One-time setup for Voicebar. From this checkout:  bash setup.sh
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
 
 command -v uv >/dev/null || brew install uv
 uv venv --python 3.12 .venv
@@ -9,6 +10,52 @@ uv pip install --python .venv/bin/python rumps pynput sounddevice numpy mlx-whis
 
 mkdir -p models
 
+# LaunchServices needs absolute PYTHONHOME / PYTHONPATH values, so write this
+# checkout's paths into Voicebar.app. Re-run setup.sh if you move the repo.
+.venv/bin/python - "$ROOT" <<'PY'
+import plistlib
+import sys
+import sysconfig
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+plist_path = root / "Voicebar.app" / "Contents" / "Info.plist"
+pythonhome = sys.base_prefix
+site = sysconfig.get_path("purelib")
+pythonpath = ":".join([str(root), site, str(root / "app_support")])
+
+with plist_path.open("rb") as fh:
+    info = plistlib.load(fh)
+env = dict(info.get("LSEnvironment") or {})
+env["PYTHONHOME"] = pythonhome
+env["PYTHONPATH"] = pythonpath
+env["VOICEBAR_AUTORUN"] = "1"
+env["PYTHONUNBUFFERED"] = "1"
+info["LSEnvironment"] = env
+with plist_path.open("wb") as fh:
+    plistlib.dump(info, fh, sort_keys=False)
+print(f"Configured Voicebar.app for {root}")
+print(f"PYTHONHOME={pythonhome}")
+PY
+
+# Point the bundled launcher at this Mac's Python 3.12 framework when needed.
+BIN="$ROOT/Voicebar.app/Contents/MacOS/Voicebar"
+PYTHONHOME="$(.venv/bin/python -c 'import sys; print(sys.base_prefix)')"
+PYLIB="$PYTHONHOME/Python"
+if command -v otool >/dev/null && command -v install_name_tool >/dev/null && [ -f "$PYLIB" ]; then
+  CURRENT="$(otool -L "$BIN" | awk '/Python.framework\/Versions\/[^/]+\/Python$/ {print $1; exit}')"
+  if [ -n "${CURRENT:-}" ] && [ "$CURRENT" != "$PYLIB" ]; then
+    install_name_tool -change "$CURRENT" "$PYLIB" "$BIN"
+  fi
+fi
+if command -v codesign >/dev/null; then
+  codesign --force --deep --sign - "$ROOT/Voicebar.app" >/dev/null
+fi
+
+chmod +x "$ROOT/run.command" "$ROOT/setup.sh" || true
+
 echo
-echo "Done. Start it with:  ~/projects/voicebar/.venv/bin/python ~/projects/voicebar/voicebar.py"
-echo "First run asks for Microphone, Accessibility and Input Monitoring (for Terminal)."
+echo "Done. Start Voicebar with:  open \"$ROOT/Voicebar.app\""
+echo "Or double-click run.command in this folder."
+echo "On first launch, grant Microphone, Accessibility, and Input Monitoring to Voicebar.app"
+echo "(System Settings → Privacy & Security). Keep those grants on Voicebar, not Terminal."

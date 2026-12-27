@@ -13,8 +13,8 @@
 <key>NSMicrophoneUsageDescription</key><string>Voicebar transcribes your speech on this Mac. Audio never leaves this Mac.</string>
 <key>LSEnvironment</key>
 <dict>
-  <key>PYTHONHOME</key><string>/opt/homebrew/Cellar/python@3.12/3.12.15_1/Frameworks/Python.framework/Versions/3.12</string>
-  <key>PYTHONPATH</key><string>/Users/gutchapa/projects/voicebar:/Users/gutchapa/projects/voicebar/.venv/lib/python3.12/site-packages:/Users/gutchapa/projects/voicebar/app_support</string>
+  <!-- PYTHONHOME and PYTHONPATH are absolute paths written by setup.sh for this checkout.
+       LaunchServices cannot expand relative PYTHONPATH entries. -->
   <key>VOICEBAR_AUTORUN</key><string>1</string>
   <key>PYTHONUNBUFFERED</key><string>1</string>
 </dict>
