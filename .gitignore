@@ -9,6 +9,8 @@ models/
 *.bak-*
 Voicebar.app.bak-*/
 voicebar.lock
+voicebar_settings.json
+voicebar_settings.json.tmp
 .env
 .env.*
 *.log

@@ -1,0 +1,282 @@
+"""Unit tests for optional offline IndicConformer speech mode."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.macos_stubs import _FakeApp, _NSWorkspace, install as install_macos_stubs
+
+_installed = install_macos_stubs()
+FakeApp, NSWorkspace = _installed if _installed else (_FakeApp, _NSWorkspace)
+
+import config as C  # noqa: E402
+import indic_stt  # noqa: E402
+import stt_engine  # noqa: E402
+import voicebar as V  # noqa: E402
+
+V._VOICEBAR_TEST_STUBS = True
+C.DEBUG_LOG = False
+C.LOCAL_LLM_ENABLED = False
+C.SPEAK_FEEDBACK = False
+
+
+AX_TEXT = {
+    "role": "AXTextArea", "subrole": None, "editable": True,
+    "value_settable": True, "error": None,
+}
+
+
+def _speech_audio(seconds=0.4):
+    return np.full(int(V.RATE * seconds), 0.1, dtype=np.float32)
+
+
+def _vb(transcript, *, target=None):
+    vb = V.Voicebar.__new__(V.Voicebar)
+    vb.hands_free = False
+    vb.clip_hands_free = False
+    vb.target_app = target
+    vb.prev_app = target
+    vb.status = ""
+    vb.heard = ""
+    vb.did = ""
+    vb.mic_name = "test-mic"
+    vb.lock = threading.Lock()
+    vb._last_whisper = None
+    vb._transcribe = lambda _audio: transcript
+    vb.stt = object()
+    return vb
+
+
+class EngineDefaultTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = Path(self.tmp.name) / "voicebar_settings.json"
+        self.addCleanup(self.tmp.cleanup)
+        self._orig = C.SETTINGS_PATH
+        C.SETTINGS_PATH = self.settings
+        stt_engine.unload_indic()
+        stt_engine._whisper = None
+
+    def tearDown(self):
+        C.SETTINGS_PATH = self._orig
+        C.STT_ENGINE = "whisper"
+        C.INDIC_LANGUAGE = "te"
+        stt_engine.unload_indic()
+        stt_engine._whisper = None
+
+    def test_english_whisper_is_the_default(self):
+        self.assertEqual(C.STT_ENGINE, "whisper")
+        self.assertEqual(C.LANGUAGE, "en")
+        self.assertEqual(stt_engine.default_engine(), "whisper")
+        self.assertEqual(stt_engine.current_engine(), "whisper")
+        self.assertFalse(self.settings.exists())
+        src = Path(C.__file__).read_text()
+        self.assertRegex(src, r'(?m)^STT_ENGINE = "whisper"')
+        self.assertRegex(src, r'(?m)^INDIC_LANGUAGE = "te"')
+        self.assertIn("indic-conformer-600m-multilingual", src)
+
+    def test_toggle_persists_indic_then_english(self):
+        self.assertEqual(stt_engine.toggle_engine(), "indic")
+        self.assertEqual(stt_engine.current_engine(), "indic")
+        saved = json.loads(self.settings.read_text())
+        self.assertEqual(saved["stt_engine"], "indic")
+        self.assertEqual(stt_engine.toggle_engine(), "whisper")
+        self.assertEqual(json.loads(self.settings.read_text())["stt_engine"], "whisper")
+
+    def test_indic_language_codes_include_requested_defaults(self):
+        for code in ("te", "ta", "hi", "kn", "ml", "bn", "mr", "gu"):
+            self.assertIn(code, indic_stt.INDIC_LANGS)
+        self.assertEqual(indic_stt.normalize_language("ta"), "ta")
+        self.assertEqual(indic_stt.normalize_language("nope"), "te")
+
+
+class LazyLoadUnloadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        C.SETTINGS_PATH = Path(self.tmp.name) / "voicebar_settings.json"
+        self.addCleanup(self.tmp.cleanup)
+        stt_engine.unload_indic()
+        stt_engine._whisper = None
+        indic_stt.unload()
+
+    def tearDown(self):
+        C.STT_ENGINE = "whisper"
+        stt_engine.unload_indic()
+        stt_engine._whisper = None
+        indic_stt.unload()
+
+    def test_indic_is_not_loaded_until_used(self):
+        self.assertFalse(indic_stt.loaded())
+        self.assertEqual(stt_engine.loaded_engines(), set())
+        fake = mock.Mock()
+        fake.transcribe.return_value = {"text": "hello"}
+        with mock.patch.object(stt_engine, "load_whisper", return_value=fake) as load_w, \
+             mock.patch.object(indic_stt, "load") as load_i:
+            stt_engine._whisper = fake
+            out = stt_engine.transcribe_whisper(np.zeros(8, np.float32), {"path_or_hf_repo": "x"})
+        self.assertEqual(out["text"], "hello")
+        load_i.assert_not_called()
+        load_w.assert_not_called()
+
+    def test_switching_to_indic_unloads_whisper_and_lazy_loads_on_transcribe(self):
+        whisper = mock.Mock()
+        stt_engine._whisper = whisper
+        loaded = {"n": 0}
+
+        def fake_load(root=None):
+            loaded["n"] += 1
+            indic_stt._session = {"last_used": 0}
+
+        with mock.patch.object(indic_stt, "load", side_effect=fake_load), \
+             mock.patch.object(indic_stt, "transcribe", return_value="నమస్తే") as transcribe, \
+             mock.patch.object(indic_stt, "loaded", side_effect=lambda: indic_stt._session is not None), \
+             mock.patch.object(stt_engine, "unload_whisper", wraps=stt_engine.unload_whisper) as unload_w:
+            stt_engine.switch_engine("indic")
+            self.assertIsNone(stt_engine._whisper)
+            unload_w.assert_called()
+            self.assertEqual(loaded["n"], 0)
+            text = stt_engine.transcribe_indic(_speech_audio())
+        self.assertEqual(text, "నమస్తే")
+        self.assertEqual(loaded["n"], 1)
+        transcribe.assert_called()
+        self.assertNotIn("whisper", stt_engine.loaded_engines())
+
+    def test_never_keeps_both_stt_models_loaded(self):
+        stt_engine._whisper = mock.Mock()
+        indic_stt._session = {"last_used": 1}
+        stt_engine._indic_loaded = True
+        with mock.patch.object(indic_stt, "load"):
+            stt_engine.load_indic()
+        self.assertIsNone(stt_engine._whisper)
+        self.assertNotEqual(stt_engine.loaded_engines(), {"whisper", "indic"})
+
+        def fake_whisper():
+            stt_engine.unload_indic()
+            stt_engine._whisper = mock.Mock()
+            return stt_engine._whisper
+
+        indic_stt._session = {"last_used": 1}
+        stt_engine._indic_loaded = True
+        with mock.patch.object(stt_engine, "load_whisper", side_effect=fake_whisper):
+            stt_engine.switch_engine("whisper")
+            stt_engine.load_whisper()
+        self.assertFalse(indic_stt.loaded())
+        self.assertEqual(stt_engine.loaded_engines(), {"whisper"})
+
+    def test_idle_unload_drops_indic_session(self):
+        indic_stt._session = {"last_used": 1.0}
+        stt_engine._indic_loaded = True
+        stt_engine._last_indic_used = 10.0
+        with mock.patch.object(C, "INDIC_IDLE_UNLOAD_S", 5):
+            self.assertFalse(stt_engine.maybe_idle_unload(now=12.0))
+            self.assertTrue(stt_engine.maybe_idle_unload(now=16.0))
+        self.assertFalse(indic_stt.loaded())
+        self.assertFalse(stt_engine.indic_loaded())
+
+
+class OfflineAndRuntimeTests(unittest.TestCase):
+    def test_offline_flags_are_set_before_indic_runtime(self):
+        self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+        self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
+        for path in (C.__file__, V.__file__, indic_stt.__file__, stt_engine.__file__):
+            src = Path(path).read_text()
+            self.assertIn("HF_HUB_OFFLINE", src)
+            self.assertNotIn("shell=True", src)
+        setup = (ROOT / "setup.sh").read_text()
+        self.assertIn("--indic", setup)
+        self.assertIn("download_indic.py", setup)
+        default_setup = setup.split('if [ "$INDIC" = 1 ]')[0]
+        self.assertNotIn("huggingface.co", default_setup)
+        self.assertNotIn("indic-conformer", default_setup)
+
+    def test_runtime_modules_do_not_download(self):
+        for path in (indic_stt.__file__, stt_engine.__file__, V.__file__):
+            src = Path(path).read_text()
+            self.assertNotIn("snapshot_download", src)
+            self.assertNotIn("hf_hub_download", src)
+            self.assertNotIn("import huggingface_hub", src)
+            self.assertNotIn("from huggingface_hub", src)
+
+    def test_ctc_greedy_emits_native_script(self):
+        vocab = [" ", "▁న", "మ", "స్తే", "|"]
+        # frames: blank, న, న, మ, blank, స్తే
+        logits = np.full((1, 6, 5), -5.0, dtype=np.float32)
+        for t, idx in enumerate([4, 1, 1, 2, 4, 3]):
+            logits[0, t, idx] = 5.0
+        text = indic_stt.ctc_greedy(logits, vocab, blank_id=4)
+        self.assertEqual(text, "నమస్తే")
+
+    def test_log_mel_shape_is_conformer_ready(self):
+        audio = np.sin(np.linspace(0, 40, 16000, dtype=np.float32))
+        feats, n = indic_stt.log_mel(audio)
+        self.assertEqual(feats.shape[0], 1)
+        self.assertEqual(feats.shape[1], 80)
+        self.assertEqual(feats.shape[2], n)
+        self.assertGreater(n, 50)
+
+    def test_has_indic_script_detects_telugu_and_not_english(self):
+        self.assertTrue(V.has_indic_script("నమస్తే"))
+        self.assertTrue(V.has_indic_script("வணக்கம்"))
+        self.assertFalse(V.has_indic_script("please write this into the editor"))
+
+
+class IndicDictationHandleTests(unittest.TestCase):
+    def setUp(self):
+        NSWorkspace._shared = None
+        self.claude = FakeApp("Claude", 202)
+        NSWorkspace.sharedWorkspace()._apps = [self.claude]
+        NSWorkspace.sharedWorkspace()._front = self.claude
+        self.tmp = tempfile.TemporaryDirectory()
+        C.SETTINGS_PATH = Path(self.tmp.name) / "voicebar_settings.json"
+        self.addCleanup(self.tmp.cleanup)
+        stt_engine.set_engine("indic")
+
+    def tearDown(self):
+        stt_engine.set_engine("whisper")
+        C.STT_ENGINE = "whisper"
+
+    def test_indian_mode_types_native_script_and_does_not_rewrite(self):
+        typed = []
+        telugu = "నమస్తే ఇది పరీక్ష"
+        vb = _vb(telugu, target=self.claude)
+        with mock.patch.object(V, "frontmost_app", return_value=self.claude), \
+             mock.patch.object(V, "type_text", side_effect=lambda t: typed.append(t)), \
+             mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(V, "running_gui_apps", return_value=[self.claude]), \
+             mock.patch.object(V, "discover_installed_apps", return_value=[]), \
+             mock.patch.object(V.brain, "classify") as classify, \
+             mock.patch.object(V.time, "sleep", return_value=None):
+            vb._handle_inner(_speech_audio())
+        classify.assert_not_called()
+        self.assertEqual(typed, [telugu])
+
+    def test_english_default_still_uses_whisper_path(self):
+        stt_engine.set_engine("whisper")
+        typed = []
+        vb = _vb("please write this into the editor", target=self.claude)
+        with mock.patch.object(V, "frontmost_app", return_value=self.claude), \
+             mock.patch.object(V, "type_text", side_effect=lambda t: typed.append(t)), \
+             mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
+             mock.patch.object(V, "running_gui_apps", return_value=[self.claude]), \
+             mock.patch.object(V, "discover_installed_apps", return_value=[]), \
+             mock.patch.object(V.time, "sleep", return_value=None), \
+             mock.patch.object(C, "SMART_ROUTER", False):
+            vb._handle_inner(_speech_audio())
+        self.assertEqual(typed, ["please write this into the editor"])
+        self.assertEqual(stt_engine.current_engine(), "whisper")
+
+
+if __name__ == "__main__":
+    unittest.main()
