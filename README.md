@@ -36,7 +36,7 @@ bash setup.sh
 
 `setup.sh`:
 
-- creates a Python 3.12 virtualenv in `.venv`
+- creates a Python 3.12 virtualenv in `.venv`, or reuses it if `.venv/bin/python` already exists
 - installs `rumps`, `pynput`, `sounddevice`, `numpy`, and `mlx-whisper`
 - writes this checkout’s paths into `Voicebar.app` (LaunchServices cannot use a relative `PYTHONPATH`)
 - points the bundled launcher at this Mac’s Python 3.12 framework when needed
@@ -65,6 +65,18 @@ Voicebar works without this. To enable the tiny Qwen router:
 
 `config.py` defaults: `LOCAL_LLM_ENABLED = True`, `LLM_IDLE_UNLOAD_S = 300`. Set `LOCAL_LLM_ENABLED = False` to skip the model entirely.
 
+### Optional Indian-language mode
+
+English + MLX Whisper stays the default. Indian-language dictation is opt-in and never mixes into English coding dictation.
+
+1. Accept the gated MIT model terms at [ai4bharat/indic-conformer-600m-multilingual](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual).
+2. Export a Hugging Face token, then run `bash setup.sh --indic`.
+3. Restart Voicebar and use the menu-bar item **Speech: English (Whisper)** to switch to the language in `INDIC_LANGUAGE` (default Tamil).
+
+`setup.sh --indic` downloads the 600M multilingual IndicConformer ONNX checkpoint into `models/indic-conformer-600m-multilingual/`, keeps the CTC path, and writes an int8 encoder. Runtime RAM is about 1.5 GB (measured peak RSS 1,563 MiB on a 16 GB Mac). Conversion quantizes the original external-data encoder in place, writes a temp graph, and publishes int8 only after ONNX validation. Expected conversion peak is under ~3.5 GiB. After a validated int8 encoder exists, setup deletes the packed fp32 copy; the original CTC download stays so conversion can be retried. The full fp32 pack is about 2.4 GB on disk and about 2.6 GB RAM, which is too heavy for this Mac. After setup, transcription stays offline: `HF_HUB_OFFLINE=1`, no Torch/NeMo, ONNX Runtime CPU only.
+
+Supported codes: `as bn brx doi gu hi kn kok ks mai ml mni mr ne or pa sa sat sd ta te ur`. Set `INDIC_LANGUAGE` in `config.py` before toggling. Indian mode types the native-script transcript into the focused app. The Qwen router does not rewrite that text.
+
 ## Usage
 
 | Action | How |
@@ -91,6 +103,9 @@ Edit `config.py`, then restart Voicebar.
 | `SEND_WORD` | `"send it"` | Trailing code word that presses Return. |
 | `ESCALATE_APP` | `"Grok Bot"` | App that receives unmatched assistant requests. |
 | `ESCALATE_AUTO_SEND` | `False` | Press Return after escalation only when this is True or you said `"send it"`. |
+| `STT_ENGINE` | `"whisper"` | `"indic"` starts in Indian-language mode. The menu-bar toggle overrides this and is saved in `voicebar_settings.json`. |
+| `INDIC_LANGUAGE` | `"ta"` | IndicConformer language code used while Indian mode is on. Tamil is the Indian-mode default; English Whisper remains the overall STT default. |
+| `INDIC_MODEL` | `models/indic-conformer-600m-multilingual` | Local IndicConformer directory. Download only with `bash setup.sh --indic`. |
 
 `HF_HUB_OFFLINE`, `HF_HUB_DISABLE_TELEMETRY`, and the loopback `127.0.0.1` bind stay on.
 

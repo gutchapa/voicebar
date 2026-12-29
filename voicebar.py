@@ -45,6 +45,8 @@ from pynput import keyboard
 import actions
 import brain
 import config as C
+import indic_stt
+import stt_engine
 
 RATE = 16000
 ON_SPACE = None            # set to the app's toggle once the window exists
@@ -68,6 +70,35 @@ def clean_transcript(text: str) -> str:
     t = NOISE_TAGS.sub(" ", text or "")
     t = " ".join(t.split())
     return t if any(ch.isalnum() for ch in t) else ""
+
+
+_INDIC_SCRIPT_RANGES = (
+    (0x0900, 0x097F),  # Devanagari
+    (0x0980, 0x09FF),  # Bengali / Assamese
+    (0x0A00, 0x0A7F),  # Gurmukhi
+    (0x0A80, 0x0AFF),  # Gujarati
+    (0x0B00, 0x0B7F),  # Odia
+    (0x0B80, 0x0BFF),  # Tamil
+    (0x0C00, 0x0C7F),  # Telugu
+    (0x0C80, 0x0CFF),  # Kannada
+    (0x0D00, 0x0D7F),  # Malayalam
+    (0x0600, 0x06FF),  # Arabic (Urdu / Kashmiri)
+    (0xABC0, 0xABFF),  # Meetei Mayek
+    (0x1C50, 0x1C7F),  # Ol Chiki
+)
+
+
+def has_indic_script(text: str) -> bool:
+    """True when the transcript contains Indian-script letters."""
+    for ch in text or "":
+        o = ord(ch)
+        if any(lo <= o <= hi for lo, hi in _INDIC_SCRIPT_RANGES):
+            return True
+    return False
+
+
+def indian_mode() -> bool:
+    return stt_engine.current_engine() == "indic"
 
 
 # Whisper repetition / hallucination guard. Thresholds are high enough to keep
@@ -974,9 +1005,11 @@ class Voicebar(rumps.App):
     def __init__(self):
         super().__init__("🎙", quit_button="Quit Voicebar")
         NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+        self.indic_menu = rumps.MenuItem(stt_engine.menu_title(), callback=lambda _: self.toggle_indic_mode())
         self.menu = [rumps.MenuItem("Toggle Hands-free", callback=lambda _: self.toggle_hands_free()),
                      rumps.MenuItem("Open Voicebar", callback=lambda _: self.show()),
-                     rumps.MenuItem("Restart Voicebar", callback=lambda _: self.restart()), None,
+                     rumps.MenuItem("Restart Voicebar", callback=lambda _: self.restart()),
+                     self.indic_menu, None,
                      rumps.MenuItem("Hold Right Option to dictate into any app", callback=None),
                      rumps.MenuItem("Open Accessibility settings", callback=lambda _: open_pane("Privacy_Accessibility")),
                      rumps.MenuItem("Open Input Monitoring settings", callback=lambda _: open_pane("Privacy_ListenEvent")),
@@ -1020,6 +1053,11 @@ class Voicebar(rumps.App):
             brain.shutdown_llm()
         except Exception as e:
             dlog(f"llm shutdown on restart failed: {e!r}")
+        try:
+            stt_engine.unload_indic()
+            stt_engine.unload_whisper()
+        except Exception as e:
+            dlog(f"stt shutdown on restart failed: {e!r}")
         pid = os.getpid()
         # Relaunch Voicebar.app itself so macOS keeps attributing Microphone,
         # Accessibility and Input Monitoring to Voicebar (not Python.app).
@@ -1110,7 +1148,7 @@ class Voicebar(rumps.App):
                 self.status = f"Stopped after {MAX_RECORD_SECONDS}s limit. Transcribing…"
         if (self.hands_free and self.stream is None and not self.busy
                 and not is_speaking()
-                and self.stt is not None and now >= self.cooldown_until):
+                and self.speech_ready() and now >= self.cooldown_until):
             if self.capped:
                 # Hands-free has no key-up to clear the 120s cap; re-arm the next utterance.
                 with self.state_lock:
@@ -1132,11 +1170,59 @@ class Voicebar(rumps.App):
         self.title = "🔴" if self.stream is not None else ("💭" if self.busy else "🎙")
 
     # ---- speech ------------------------------------------------------------------
+    def speech_ready(self) -> bool:
+        """True when the active engine can transcribe, including Indic lazy-load."""
+        if indian_mode():
+            return indic_stt.model_available()
+        return self.stt is not None
+
+    def toggle_indic_mode(self):
+        """Menu-bar switch between English Whisper and the configured Indian language."""
+        if self.stream is not None or self.busy:
+            self.status = "Stop dictation before switching speech language."
+            return
+        if stt_engine.current_engine() == "indic":
+            stt_engine.switch_engine("whisper")
+            self.status = "Loading English Whisper…"
+            threading.Thread(target=self._load_stt, daemon=True).start()
+        else:
+            if not indic_stt.model_available():
+                self.status = "Indian-language model missing. Run: bash setup.sh --indic"
+                self.did = "English Whisper stays the default until IndicConformer is installed."
+                return
+            stt_engine.switch_engine("indic")
+            self.stt = None
+            self.status = (f"Indian mode: {indic_stt.language_label()}. "
+                           "Hold Right Option and speak.")
+        self._refresh_indic_menu()
+        dlog(f"stt engine -> {stt_engine.current_engine()} lang={stt_engine.current_indic_language()}")
+
+    def _refresh_indic_menu(self):
+        item = getattr(self, "indic_menu", None)
+        if item is None:
+            return
+        title = stt_engine.menu_title()
+        try:
+            item.title = title
+        except Exception:
+            try:
+                item.setTitle_(title)
+            except Exception:
+                pass
+
     def _load_stt(self):
         try:
-            import mlx_whisper
-            mlx_whisper.transcribe(np.zeros(RATE, dtype=np.float32), path_or_hf_repo=C.STT_MODEL)
-            self.stt = mlx_whisper
+            if indian_mode():
+                # Lazy: do not load IndicConformer until the first Indian-mode clip.
+                self.stt = None
+                if indic_stt.model_available():
+                    self.status = (f"Indian mode: {indic_stt.language_label()}. "
+                                   "Hold Right Option and speak.")
+                else:
+                    self.status = "Indian-language model missing. Run: bash setup.sh --indic"
+                dlog("indic mode ready for lazy load; whisper not loaded")
+                return
+            self.stt = stt_engine.load_whisper()
             self.status = "Ready. Hold Right Option (or Space) and speak."
             dlog("speech model loaded; ready")
         except Exception as e:
@@ -1146,8 +1232,14 @@ class Voicebar(rumps.App):
             dlog("speech model failed to load: " + traceback.format_exc())
 
     def _transcribe_raw(self, audio):
-        result = self.stt.transcribe(normalize_audio(audio), **stt_decode_options()) or {}
+        samples = normalize_audio(audio)
+        if indian_mode():
+            self._last_whisper = None
+            return str(stt_engine.transcribe_indic(samples) or "").strip()
+        result = stt_engine.transcribe_whisper(samples, stt_decode_options())
         self._last_whisper = result if isinstance(result, dict) else {"text": str(result)}
+        if self.stt is None:
+            self.stt = stt_engine._whisper
         return str(self._last_whisper.get("text") or "").strip()
 
     def _transcribe(self, audio):
@@ -1257,7 +1349,7 @@ class Voicebar(rumps.App):
                 return
             if self.capped and self.hands_free:
                 self.capped = False
-            if self.stt is None:
+            if not self.speech_ready():
                 self.status = "Still loading the speech model…"
                 dlog("start() skipped: speech model still loading")
                 return
@@ -1416,7 +1508,7 @@ class Voicebar(rumps.App):
             return
         duration_s = len(audio) / RATE
         hands_free_clip = bool(self.clip_hands_free or self.hands_free)
-        whisper_reason = whisper_segment_reject_reason(
+        whisper_reason = None if indian_mode() else whisper_segment_reject_reason(
             getattr(self, "_last_whisper", None),
             rms=rms, duration_s=duration_s, hands_free_clip=hands_free_clip,
         )
@@ -1447,7 +1539,8 @@ class Voicebar(rumps.App):
             installed = discover_installed_apps()
         except Exception:
             installed = []
-        if getattr(C, "APP_ROUTING", True) and not bare_send:
+        indic_clip = indian_mode() or has_indic_script(text)
+        if getattr(C, "APP_ROUTING", True) and not bare_send and not indic_clip:
             route_app, route_body, route_send, route_kind = route_from_transcript(
                 text, names, getattr(C, "SEND_WORD", None), installed=installed)
         routed = route_app is not None
@@ -1456,7 +1549,7 @@ class Voicebar(rumps.App):
         if routed:
             dlog(f"brain decision: app route app={route_app} kind={route_kind} body={_q(route_body)}")
         elif getattr(C, "SMART_ROUTER", True) and not bare_send:
-            local = brain.rules(text)
+            local = None if indic_clip else brain.rules(text)
             if local and local.get("action") == "quit_app":
                 resolved = resolve_known_app(local.get("app", ""), names, installed=installed)
                 if resolved:
@@ -1467,15 +1560,20 @@ class Voicebar(rumps.App):
             if local:
                 self._run_local_action(local, text)
                 return
-            llm_result = self._classify_with_local_llm(text, names, installed)
-            if llm_result == "handled":
-                return
-            if isinstance(llm_result, tuple):
-                route_app, route_body, route_send, route_kind = llm_result
-                routed = route_app is not None
-                dlog(f"brain decision: llm route app={route_app} kind={route_kind} body={_q(route_body)}")
-            elif llm_result == "dictate":
+            if indic_clip:
+                # Qwen is an English intent router. Native-script dictation stays dictation.
+                dlog("indic transcript: skipping English router; defaulting to dictate")
                 llm_dictate = True
+            else:
+                llm_result = self._classify_with_local_llm(text, names, installed)
+                if llm_result == "handled":
+                    return
+                if isinstance(llm_result, tuple):
+                    route_app, route_body, route_send, route_kind = llm_result
+                    routed = route_app is not None
+                    dlog(f"brain decision: llm route app={route_app} kind={route_kind} body={_q(route_body)}")
+                elif llm_result == "dictate":
+                    llm_dictate = True
         if routed:
             target = find_running_app(route_app)
             dlog(f"routed: app={route_app} pid={target.processIdentifier() if target is not None else None} "
@@ -1526,7 +1624,7 @@ class Voicebar(rumps.App):
             if is_regular_gui_app(front):
                 target = front
         if target is None or target.processIdentifier() == os.getpid():
-            if getattr(C, "SMART_ROUTER", True) and not routed:
+            if getattr(C, "SMART_ROUTER", True) and not routed and not indic_clip:
                 dlog("brain decision: no dictation target; escalating")
                 self._escalate_request(text, names, installed)
                 return
@@ -1542,7 +1640,7 @@ class Voicebar(rumps.App):
                 policy = None
             dlog(f"skipped: target {name} pid={target.processIdentifier()} "
                  f"activationPolicy={policy} is not a regular GUI app; nothing typed")
-            if getattr(C, "SMART_ROUTER", True) and not routed:
+            if getattr(C, "SMART_ROUTER", True) and not routed and not indic_clip:
                 dlog("brain decision: accessory target; escalating instead of typing")
                 self._escalate_request(text, names, installed)
                 return
@@ -1586,10 +1684,17 @@ class Voicebar(rumps.App):
              f"value_settable={info['value_settable']} error={info['error']}")
         focused_text = text_field_focused(info)
         if llm_dictate and not focused_text:
+            if indic_clip:
+                dlog("indic transcript: dictate with no text field; not escalating")
+                self.status = "Click a text field first."
+                self.did = "Didn't type the Indian-language transcript: no text field is focused."
+                speak_feedback("Click a text field first.")
+                return
             dlog("brain decision: llm chose dictate but no text field is focused; escalating")
             self._escalate_request(text, names, installed)
             return
         if (getattr(C, "SMART_ROUTER", True) and not routed and not llm_dictate
+                and not indic_clip
                 and (brain.looks_like_assistant_request(text) or not focused_text)):
             reason = ("assistant request" if brain.looks_like_assistant_request(text)
                       else f"no text field ({info.get('role')})")
@@ -1904,6 +2009,11 @@ class Voicebar(rumps.App):
 def shutdown_local_llm() -> None:
     try:
         brain.shutdown_llm()
+    except Exception:
+        pass
+    try:
+        stt_engine.unload_indic()
+        stt_engine.unload_whisper()
     except Exception:
         pass
 

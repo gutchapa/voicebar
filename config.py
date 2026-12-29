@@ -11,6 +11,11 @@ from pynput import keyboard
 HOME = Path(__file__).resolve().parent            # repo / checkout directory
 HOTKEY = keyboard.Key.alt_r                       # hold Right Option to talk
 LANGUAGE = "en"                                   # set None to auto-detect
+STT_ENGINE = "whisper"                            # 'whisper' (default English) or 'indic' (opt-in)
+INDIC_LANGUAGE = "ta"                             # ta, te, hi, kn, ml, bn, mr, gu, and the other IN-22 codes
+INDIC_MODEL = HOME / "models" / "indic-conformer-600m-multilingual"
+INDIC_IDLE_UNLOAD_S = 300                         # unload IndicConformer after idle; Whisper stays the default
+SETTINGS_PATH = HOME / "voicebar_settings.json"   # menu-bar engine toggle
 # Whisper spelling hints. Add your own names and terms after these defaults.
 INITIAL_PROMPT = "Grok, Grok Bot, Claude, Voicebar, MLX, Whisper, Cursor"
 SEND_WORD = "send it"                                # say at end to press Enter; set None to disable
