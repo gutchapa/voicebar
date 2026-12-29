@@ -73,7 +73,7 @@ English + MLX Whisper stays the default. Indian-language dictation is opt-in and
 2. Export a Hugging Face token, then run `bash setup.sh --indic`.
 3. Restart Voicebar and use the menu-bar item **Speech: English (Whisper)** to switch to the language in `INDIC_LANGUAGE` (default Tamil).
 
-`setup.sh --indic` downloads the 600M multilingual IndicConformer ONNX checkpoint into `models/indic-conformer-600m-multilingual/`, keeps the CTC path, and writes an int8 encoder so runtime RAM stays around 1.1 GB. The full fp32 pack is about 2.4 GB on disk and about 2.6 GB RAM, which is too heavy for this Mac. After setup, transcription stays offline: `HF_HUB_OFFLINE=1`, no Torch/NeMo, ONNX Runtime CPU only.
+`setup.sh --indic` downloads the 600M multilingual IndicConformer ONNX checkpoint into `models/indic-conformer-600m-multilingual/`, keeps the CTC path, and writes an int8 encoder. Runtime RAM is about 1.5 GB (measured peak RSS 1,563 MiB on a 16 GB Mac). Conversion quantizes the original external-data encoder in place, writes a temp graph, and publishes int8 only after ONNX validation. Expected conversion peak is under ~3.5 GiB. After a validated int8 encoder exists, setup deletes the packed fp32 copy; the original CTC download stays so conversion can be retried. The full fp32 pack is about 2.4 GB on disk and about 2.6 GB RAM, which is too heavy for this Mac. After setup, transcription stays offline: `HF_HUB_OFFLINE=1`, no Torch/NeMo, ONNX Runtime CPU only.
 
 Supported codes: `as bn brx doi gu hi kn kok ks mai ml mni mr ne or pa sa sat sd ta te ur`. Set `INDIC_LANGUAGE` in `config.py` before toggling. Indian mode types the native-script transcript into the focused app. The Qwen router does not rewrite that text.
 

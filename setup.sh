@@ -58,17 +58,25 @@ print(f"PYTHONHOME={pythonhome}")
 PY
 
 # Point the bundled launcher at this Mac's Python 3.12 framework when needed.
+# Parse otool output in Python so macOS BSD awk never sees a regex character class.
 BIN="$ROOT/Voicebar.app/Contents/MacOS/Voicebar"
 PYTHONHOME="$(.venv/bin/python -c 'import sys; print(sys.base_prefix)')"
 PYLIB="$PYTHONHOME/Python"
 if command -v otool >/dev/null && command -v install_name_tool >/dev/null && [ -f "$PYLIB" ]; then
-  CURRENT="$(otool -L "$BIN" | awk '/Python.framework\/Versions\/[^/]+\/Python$/ {print $1; exit}')"
+  CURRENT="$(otool -L "$BIN" | .venv/bin/python -c '
+import sys
+for raw in sys.stdin:
+    path = raw.strip().split(" ", 1)[0]
+    if "/Python.framework/Versions/" in path and path.endswith("/Python"):
+        print(path)
+        break
+')"
   if [ -n "${CURRENT:-}" ] && [ "$CURRENT" != "$PYLIB" ]; then
     install_name_tool -change "$CURRENT" "$PYLIB" "$BIN"
   fi
 fi
 if command -v codesign >/dev/null; then
-  codesign --force --deep --sign - "$ROOT/Voicebar.app"
+  codesign --force --deep -s - "$ROOT/Voicebar.app"
   codesign --verify --deep "$ROOT/Voicebar.app"
 fi
 

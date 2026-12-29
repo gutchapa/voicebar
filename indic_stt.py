@@ -56,12 +56,9 @@ def assets_dir(root: Path | None = None) -> Path:
 
 
 def encoder_path(root: Path | None = None) -> Path | None:
-    assets = assets_dir(root)
-    for name in ("encoder.int8.onnx", "encoder.onnx"):
-        path = assets / name
-        if path.is_file():
-            return path
-    return None
+    """Runtime loads the validated int8 encoder only. fp32 is too large for this Mac."""
+    path = assets_dir(root) / "encoder.int8.onnx"
+    return path if path.is_file() else None
 
 
 def model_available(root: Path | None = None) -> bool:
@@ -84,16 +81,50 @@ def language_label(code: str | None = None) -> str:
     return INDIC_LANG_NAMES.get(lang, lang)
 
 
+# NeMo FilterbankFeatures defaults: mel_scale="slaney", mel_norm="slaney".
+# Slaney scale is linear below 1 kHz and log above it. HTK uses 2595*log10(1+f/700).
+_SLANEY_F_SP = 200.0 / 3.0
+_SLANEY_MIN_LOG_HZ = 1000.0
+_SLANEY_MIN_LOG_MEL = _SLANEY_MIN_LOG_HZ / _SLANEY_F_SP
+_SLANEY_LOGSTEP = np.log(6.4) / 27.0
+
+
 def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray:
-    return 2595.0 * np.log10(1.0 + np.asarray(hz, dtype=np.float64) / 700.0)
+    freq = np.asarray(hz, dtype=np.float64)
+    mels = freq / _SLANEY_F_SP
+    log_region = freq >= _SLANEY_MIN_LOG_HZ
+    if freq.ndim == 0:
+        if bool(log_region):
+            return np.asarray(
+                _SLANEY_MIN_LOG_MEL + np.log(freq / _SLANEY_MIN_LOG_HZ) / _SLANEY_LOGSTEP
+            )
+        return np.asarray(mels)
+    mels = np.array(mels, dtype=np.float64, copy=True)
+    mels[log_region] = (
+        _SLANEY_MIN_LOG_MEL + np.log(freq[log_region] / _SLANEY_MIN_LOG_HZ) / _SLANEY_LOGSTEP
+    )
+    return mels
 
 
 def _mel_to_hz(mel: np.ndarray | float) -> np.ndarray:
-    return 700.0 * (10.0 ** (np.asarray(mel, dtype=np.float64) / 2595.0) - 1.0)
+    mels = np.asarray(mel, dtype=np.float64)
+    hz = mels * _SLANEY_F_SP
+    log_region = mels >= _SLANEY_MIN_LOG_MEL
+    if mels.ndim == 0:
+        if bool(log_region):
+            return np.asarray(
+                _SLANEY_MIN_LOG_HZ * np.exp(_SLANEY_LOGSTEP * (mels - _SLANEY_MIN_LOG_MEL))
+            )
+        return np.asarray(hz)
+    hz = np.array(hz, dtype=np.float64, copy=True)
+    hz[log_region] = _SLANEY_MIN_LOG_HZ * np.exp(
+        _SLANEY_LOGSTEP * (mels[log_region] - _SLANEY_MIN_LOG_MEL)
+    )
+    return hz
 
 
 def mel_filterbank(sr: int = SAMPLE_RATE, n_fft: int = N_FFT, n_mels: int = N_MELS) -> np.ndarray:
-    """Slaney-normalized triangular mel filterbank, matching NeMo / librosa."""
+    """Slaney-scale triangular mel filterbank with Slaney area norm, matching NeMo."""
     n_bins = n_fft // 2 + 1
     fft_freqs = np.linspace(0.0, sr / 2.0, n_bins)
     mel_pts = np.linspace(_hz_to_mel(0.0), _hz_to_mel(sr / 2.0), n_mels + 2)

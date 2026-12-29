@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -108,20 +109,30 @@ def loaded_engines() -> set[str]:
 
 
 def unload_whisper() -> None:
-    """Drop the MLX Whisper singleton and Metal cache when possible."""
+    """Drop the MLX Whisper singleton and Metal cache when possible.
+
+    Do not import MLX or mlx_whisper just to unload a model that was never loaded.
+    """
     global _whisper
+    whisper_was_loaded = _whisper is not None
+    mlx_already_imported = any(
+        name == "mlx_whisper" or name.startswith("mlx_whisper.") or name == "mlx" or name.startswith("mlx.")
+        for name in sys.modules
+    )
     _whisper = None
-    try:
-        from mlx_whisper.transcribe import ModelHolder
-        ModelHolder.model = None
-        ModelHolder.model_path = None
-    except Exception:
-        pass
-    try:
-        import mlx.core as mx
-        mx.metal.clear_cache()
-    except Exception:
-        pass
+    if not whisper_was_loaded and not mlx_already_imported:
+        return
+    transcribe_mod = sys.modules.get("mlx_whisper.transcribe")
+    holder = getattr(transcribe_mod, "ModelHolder", None) if transcribe_mod is not None else None
+    if holder is not None:
+        holder.model = None
+        holder.model_path = None
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        try:
+            mx.metal.clear_cache()
+        except Exception:
+            pass
     gc.collect()
 
 

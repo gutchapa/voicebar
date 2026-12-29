@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +23,7 @@ _installed = install_macos_stubs()
 FakeApp, NSWorkspace = _installed if _installed else (_FakeApp, _NSWorkspace)
 
 import config as C  # noqa: E402
+import download_indic  # noqa: E402
 import indic_stt  # noqa: E402
 import stt_engine  # noqa: E402
 import voicebar as V  # noqa: E402
@@ -181,6 +183,15 @@ class LazyLoadUnloadTests(unittest.TestCase):
         self.assertFalse(indic_stt.loaded())
         self.assertEqual(stt_engine.loaded_engines(), {"whisper"})
 
+    def test_unload_whisper_does_not_import_mlx_when_never_loaded(self):
+        stt_engine._whisper = None
+        before = {name for name in sys.modules if name == "mlx" or name.startswith("mlx.")
+                  or name == "mlx_whisper" or name.startswith("mlx_whisper.")}
+        stt_engine.unload_whisper()
+        after = {name for name in sys.modules if name == "mlx" or name.startswith("mlx.")
+                 or name == "mlx_whisper" or name.startswith("mlx_whisper.")}
+        self.assertEqual(after, before)
+
     def test_idle_unload_drops_indic_session(self):
         indic_stt._session = {"last_used": 1.0}
         stt_engine._indic_loaded = True
@@ -228,9 +239,22 @@ class OfflineAndRuntimeTests(unittest.TestCase):
         self.assertIn("else", before)
         self.assertIn("uv pip install --python .venv/bin/python", setup)
         self.assertIn("Info.plist", setup)
-        self.assertIn("codesign --force --deep --sign -", setup)
+        self.assertIn("codesign --force --deep -s -", setup)
         self.assertIn("codesign --verify --deep", setup)
         self.assertIn("download_indic.py", setup)
+
+    def test_setup_parses_otool_without_bsd_awk_character_class(self):
+        setup = (ROOT / "setup.sh").read_text()
+        code = "\n".join(
+            line for line in setup.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        self.assertNotIn("awk", code)
+        self.assertNotIn("[^/]", setup)
+        self.assertIn("Python.framework/Versions/", setup)
+        self.assertIn(".venv/bin/python -c", setup)
+        self.assertIn("codesign --force --deep -s -", setup)
+        self.assertIn("codesign --verify --deep", setup)
 
     def test_runtime_modules_do_not_download(self):
         for path in (indic_stt.__file__, stt_engine.__file__, V.__file__):
@@ -248,6 +272,15 @@ class OfflineAndRuntimeTests(unittest.TestCase):
             logits[0, t, idx] = 5.0
         text = indic_stt.ctc_greedy(logits, vocab, blank_id=4)
         self.assertEqual(text, "నమస్తే")
+
+    def test_mel_scale_is_slaney_not_htk(self):
+        # Slaney mel(1000 Hz) is exactly 15. HTK mel(1000 Hz) is ~999.985.
+        self.assertAlmostEqual(float(indic_stt._hz_to_mel(1000.0)), 15.0, places=5)
+        self.assertLess(float(indic_stt._hz_to_mel(1000.0)), 20.0)
+        self.assertAlmostEqual(float(indic_stt._mel_to_hz(15.0)), 1000.0, places=4)
+        src = Path(indic_stt.__file__).read_text()
+        self.assertIn('mel_scale="slaney"', src)
+        self.assertNotIn("2595.0 * np.log10", src)
 
     def test_log_mel_shape_is_conformer_ready(self):
         audio = np.sin(np.linspace(0, 40, 16000, dtype=np.float32))
@@ -293,6 +326,21 @@ class IndicDictationHandleTests(unittest.TestCase):
         classify.assert_not_called()
         self.assertEqual(typed, [tamil])
 
+    def test_runtime_requires_validated_int8_encoder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "encoder.onnx").write_bytes(b"fp32")
+            (assets / "ctc_decoder.onnx").write_bytes(b"ctc")
+            (assets / "vocab.json").write_text("{}", encoding="utf-8")
+            (assets / "language_masks.json").write_text("{}", encoding="utf-8")
+            self.assertIsNone(indic_stt.encoder_path(root))
+            self.assertFalse(indic_stt.model_available(root))
+            (assets / "encoder.int8.onnx").write_bytes(b"int8")
+            self.assertEqual(indic_stt.encoder_path(root), assets / "encoder.int8.onnx")
+            self.assertTrue(indic_stt.model_available(root))
+
     def test_english_default_still_uses_whisper_path(self):
         stt_engine.set_engine("whisper")
         typed = []
@@ -307,6 +355,79 @@ class IndicDictationHandleTests(unittest.TestCase):
             vb._handle_inner(_speech_audio())
         self.assertEqual(typed, ["please write this into the editor"])
         self.assertEqual(stt_engine.current_engine(), "whisper")
+
+
+class IndicConversionTests(unittest.TestCase):
+    def _ctc_tree(self, root: Path) -> Path:
+        dest = root / "models" / "indic-conformer-600m-multilingual"
+        assets = dest / "assets"
+        assets.mkdir(parents=True)
+        (assets / "encoder.onnx").write_bytes(b"x" * 200)
+        (assets / "ctc_decoder.onnx").write_bytes(b"ctc")
+        (assets / "vocab.json").write_text("{}", encoding="utf-8")
+        (assets / "language_masks.json").write_text("{}", encoding="utf-8")
+        (assets / "encoder.fp32.onnx").write_bytes(b"packed")
+        (assets / "encoder.fp32.onnx.data").write_bytes(b"packed-data")
+        return dest
+
+    def test_quantize_publishes_atomically_and_deletes_packed_fp32(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = self._ctc_tree(Path(tmp))
+            assets = dest / "assets"
+
+            def fake_quantize(**kwargs):
+                out = Path(kwargs["model_output"])
+                self.assertIn(".int8-build", str(out))
+                self.assertTrue(kwargs["use_external_data_format"])
+                self.assertEqual(Path(kwargs["model_input"]).name, "encoder.onnx")
+                out.write_bytes(b"q" * 200)
+                (out.parent / "encoder.int8.onnx.data").write_bytes(b"weights")
+
+            fake_quant = types.ModuleType("onnxruntime.quantization")
+            fake_quant.QuantType = types.SimpleNamespace(QInt8="QInt8")
+            fake_quant.quantize_dynamic = fake_quantize
+            fake_ort = types.ModuleType("onnxruntime")
+            fake_ort.quantization = fake_quant
+            with mock.patch.dict(sys.modules, {
+                "onnxruntime": fake_ort,
+                "onnxruntime.quantization": fake_quant,
+            }), mock.patch.object(download_indic, "_validate_onnx"):
+                published = download_indic.pack_and_quantize(dest)
+            self.assertEqual(published, assets / "encoder.int8.onnx")
+            self.assertTrue((assets / "encoder.int8.onnx").is_file())
+            self.assertTrue((assets / "encoder.int8.onnx.data").is_file())
+            self.assertFalse((assets / "encoder.fp32.onnx").exists())
+            self.assertFalse((assets / "encoder.fp32.onnx.data").exists())
+            self.assertFalse((assets / ".int8-build").exists())
+            self.assertTrue((assets / "encoder.onnx").is_file())
+
+    def test_failed_quantization_does_not_publish_or_claim_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = self._ctc_tree(root)
+            assets = dest / "assets"
+
+            def boom(**_kwargs):
+                raise RuntimeError("quantize exploded")
+
+            fake_quant = types.ModuleType("onnxruntime.quantization")
+            fake_quant.QuantType = types.SimpleNamespace(QInt8="QInt8")
+            fake_quant.quantize_dynamic = boom
+            fake_ort = types.ModuleType("onnxruntime")
+            fake_ort.quantization = fake_quant
+            with mock.patch.object(download_indic, "dest_dir", return_value=dest), \
+                 mock.patch.dict(sys.modules, {
+                     "onnxruntime": fake_ort,
+                     "onnxruntime.quantization": fake_quant,
+                 }), \
+                 mock.patch("sys.stdout"), \
+                 mock.patch("sys.stderr") as err:
+                rc = download_indic.main([str(root)])
+            self.assertEqual(rc, 1)
+            self.assertFalse((assets / "encoder.int8.onnx").exists())
+            err_text = "".join(str(c) for c in err.write.call_args_list)
+            self.assertIn("Quantization failed", err_text)
+            self.assertNotIn("Indian-language mode is ready", err_text)
 
 
 if __name__ == "__main__":
