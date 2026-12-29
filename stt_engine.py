@@ -68,7 +68,7 @@ def current_indic_language() -> str:
     stored = str(_read_settings().get("indic_language") or "").strip().lower()
     if stored in indic_stt.INDIC_LANGS:
         return stored
-    return indic_stt.normalize_language(getattr(C, "INDIC_LANGUAGE", "te"))
+    return indic_stt.normalize_language(getattr(C, "INDIC_LANGUAGE", "ta"))
 
 
 def set_engine(engine: str, indic_language: str | None = None) -> str:

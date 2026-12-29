@@ -75,8 +75,8 @@ def model_available(root: Path | None = None) -> bool:
 
 
 def normalize_language(code: str | None) -> str:
-    lang = str(code or getattr(C, "INDIC_LANGUAGE", "te") or "te").strip().lower()
-    return lang if lang in INDIC_LANGS else "te"
+    lang = str(code or getattr(C, "INDIC_LANGUAGE", "ta") or "ta").strip().lower()
+    return lang if lang in INDIC_LANGS else "ta"
 
 
 def language_label(code: str | None = None) -> str:

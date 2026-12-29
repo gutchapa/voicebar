@@ -72,7 +72,7 @@ class EngineDefaultTests(unittest.TestCase):
     def tearDown(self):
         C.SETTINGS_PATH = self._orig
         C.STT_ENGINE = "whisper"
-        C.INDIC_LANGUAGE = "te"
+        C.INDIC_LANGUAGE = "ta"
         stt_engine.unload_indic()
         stt_engine._whisper = None
 
@@ -84,7 +84,10 @@ class EngineDefaultTests(unittest.TestCase):
         self.assertFalse(self.settings.exists())
         src = Path(C.__file__).read_text()
         self.assertRegex(src, r'(?m)^STT_ENGINE = "whisper"')
-        self.assertRegex(src, r'(?m)^INDIC_LANGUAGE = "te"')
+        self.assertRegex(src, r'(?m)^INDIC_LANGUAGE = "ta"')
+        self.assertEqual(C.INDIC_LANGUAGE, "ta")
+        self.assertEqual(stt_engine.current_indic_language(), "ta")
+        self.assertEqual(indic_stt.language_label(), "Tamil")
         self.assertIn("indic-conformer-600m-multilingual", src)
 
     def test_toggle_persists_indic_then_english(self):
@@ -92,6 +95,8 @@ class EngineDefaultTests(unittest.TestCase):
         self.assertEqual(stt_engine.current_engine(), "indic")
         saved = json.loads(self.settings.read_text())
         self.assertEqual(saved["stt_engine"], "indic")
+        self.assertEqual(stt_engine.current_indic_language(), "ta")
+        self.assertIn("Tamil", stt_engine.menu_title())
         self.assertEqual(stt_engine.toggle_engine(), "whisper")
         self.assertEqual(json.loads(self.settings.read_text())["stt_engine"], "whisper")
 
@@ -99,7 +104,8 @@ class EngineDefaultTests(unittest.TestCase):
         for code in ("te", "ta", "hi", "kn", "ml", "bn", "mr", "gu"):
             self.assertIn(code, indic_stt.INDIC_LANGS)
         self.assertEqual(indic_stt.normalize_language("ta"), "ta")
-        self.assertEqual(indic_stt.normalize_language("nope"), "te")
+        self.assertEqual(indic_stt.normalize_language(None), "ta")
+        self.assertEqual(indic_stt.normalize_language("nope"), "ta")
 
 
 class LazyLoadUnloadTests(unittest.TestCase):
@@ -249,8 +255,8 @@ class IndicDictationHandleTests(unittest.TestCase):
 
     def test_indian_mode_types_native_script_and_does_not_rewrite(self):
         typed = []
-        telugu = "నమస్తే ఇది పరీక్ష"
-        vb = _vb(telugu, target=self.claude)
+        tamil = "வணக்கம் இது சோதனை"
+        vb = _vb(tamil, target=self.claude)
         with mock.patch.object(V, "frontmost_app", return_value=self.claude), \
              mock.patch.object(V, "type_text", side_effect=lambda t: typed.append(t)), \
              mock.patch.object(V, "focused_element_info", return_value=AX_TEXT), \
@@ -260,7 +266,7 @@ class IndicDictationHandleTests(unittest.TestCase):
              mock.patch.object(V.time, "sleep", return_value=None):
             vb._handle_inner(_speech_audio())
         classify.assert_not_called()
-        self.assertEqual(typed, [telugu])
+        self.assertEqual(typed, [tamil])
 
     def test_english_default_still_uses_whisper_path(self):
         stt_engine.set_engine("whisper")

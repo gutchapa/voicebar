@@ -71,7 +71,7 @@ English + MLX Whisper stays the default. Indian-language dictation is opt-in and
 
 1. Accept the gated MIT model terms at [ai4bharat/indic-conformer-600m-multilingual](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual).
 2. Export a Hugging Face token, then run `bash setup.sh --indic`.
-3. Restart Voicebar and use the menu-bar item **Speech: English (Whisper)** to switch to the language in `INDIC_LANGUAGE` (default Telugu).
+3. Restart Voicebar and use the menu-bar item **Speech: English (Whisper)** to switch to the language in `INDIC_LANGUAGE` (default Tamil).
 
 `setup.sh --indic` downloads the 600M multilingual IndicConformer ONNX checkpoint into `models/indic-conformer-600m-multilingual/`, keeps the CTC path, and writes an int8 encoder so runtime RAM stays around 1.1 GB. The full fp32 pack is about 2.4 GB on disk and about 2.6 GB RAM, which is too heavy for this Mac. After setup, transcription stays offline: `HF_HUB_OFFLINE=1`, no Torch/NeMo, ONNX Runtime CPU only.
 
@@ -104,7 +104,7 @@ Edit `config.py`, then restart Voicebar.
 | `ESCALATE_APP` | `"Grok Bot"` | App that receives unmatched assistant requests. |
 | `ESCALATE_AUTO_SEND` | `False` | Press Return after escalation only when this is True or you said `"send it"`. |
 | `STT_ENGINE` | `"whisper"` | `"indic"` starts in Indian-language mode. The menu-bar toggle overrides this and is saved in `voicebar_settings.json`. |
-| `INDIC_LANGUAGE` | `"te"` | IndicConformer language code used while Indian mode is on. |
+| `INDIC_LANGUAGE` | `"ta"` | IndicConformer language code used while Indian mode is on. Tamil is the Indian-mode default; English Whisper remains the overall STT default. |
 | `INDIC_MODEL` | `models/indic-conformer-600m-multilingual` | Local IndicConformer directory. Download only with `bash setup.sh --indic`. |
 
 `HF_HUB_OFFLINE`, `HF_HUB_DISABLE_TELEMETRY`, and the loopback `127.0.0.1` bind stay on.
