@@ -18,7 +18,13 @@ for arg in "$@"; do
 done
 
 command -v uv >/dev/null || brew install uv
-uv venv --python 3.12 .venv
+# Reuse an existing virtualenv. uv 0.11+ exits 2 if .venv already exists.
+# Never wipe a working install.
+if [ -x .venv/bin/python ]; then
+  echo "Reusing existing .venv"
+else
+  uv venv --python 3.12 --allow-existing .venv
+fi
 uv pip install --python .venv/bin/python rumps pynput sounddevice numpy mlx-whisper
 
 mkdir -p models
@@ -62,7 +68,8 @@ if command -v otool >/dev/null && command -v install_name_tool >/dev/null && [ -
   fi
 fi
 if command -v codesign >/dev/null; then
-  codesign --force --deep --sign - "$ROOT/Voicebar.app" >/dev/null
+  codesign --force --deep --sign - "$ROOT/Voicebar.app"
+  codesign --verify --deep "$ROOT/Voicebar.app"
 fi
 
 chmod +x "$ROOT/run.command" "$ROOT/setup.sh" || true

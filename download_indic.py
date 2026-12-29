@@ -59,7 +59,7 @@ def pack_and_quantize(dest: Path) -> Path:
     src = assets / "encoder.onnx"
     packed = assets / "encoder.fp32.onnx"
     int8 = assets / "encoder.int8.onnx"
-    if not src.is_file() and not packed.is_file() and int8.is_file():
+    if int8.is_file() and (assets / "ctc_decoder.onnx").is_file():
         return int8
     model = onnx.load(str(src if src.is_file() else packed), load_external_data=True)
     onnx.save_model(
@@ -91,18 +91,21 @@ def main(argv: list[str] | None = None) -> int:
     if _have_ctc_files(dest) and (dest / "assets" / "encoder.int8.onnx").is_file():
         print("IndicConformer int8 CTC files already present; skipping download.")
         return 0
-    # Download is the one allowed network step, and only behind --indic.
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    try:
-        download(dest, token)
-    except Exception as e:
-        print(f"Download failed: {e}", file=sys.stderr)
-        print("Set HF_TOKEN after accepting the model terms, then re-run:", file=sys.stderr)
-        print("  bash setup.sh --indic", file=sys.stderr)
-        return 1
-    finally:
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    if _have_ctc_files(dest):
+        print("IndicConformer CTC files already present; converting encoder to int8.")
+    else:
+        # Download is the one allowed network step, and only behind --indic.
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        try:
+            download(dest, token)
+        except Exception as e:
+            print(f"Download failed: {e}", file=sys.stderr)
+            print("Set HF_TOKEN after accepting the model terms, then re-run:", file=sys.stderr)
+            print("  bash setup.sh --indic", file=sys.stderr)
+            return 1
+        finally:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     try:
         out = pack_and_quantize(dest)
         print(f"Wrote quantized encoder: {out}")

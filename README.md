@@ -36,7 +36,7 @@ bash setup.sh
 
 `setup.sh`:
 
-- creates a Python 3.12 virtualenv in `.venv`
+- creates a Python 3.12 virtualenv in `.venv`, or reuses it if `.venv/bin/python` already exists
 - installs `rumps`, `pynput`, `sounddevice`, `numpy`, and `mlx-whisper`
 - writes this checkout’s paths into `Voicebar.app` (LaunchServices cannot use a relative `PYTHONPATH`)
 - points the bundled launcher at this Mac’s Python 3.12 framework when needed

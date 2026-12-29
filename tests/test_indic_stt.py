@@ -207,6 +207,31 @@ class OfflineAndRuntimeTests(unittest.TestCase):
         self.assertNotIn("huggingface.co", default_setup)
         self.assertNotIn("indic-conformer", default_setup)
 
+    def test_setup_reuses_existing_venv_and_never_clears(self):
+        setup = (ROOT / "setup.sh").read_text()
+        code_lines = [
+            line for line in setup.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        code = "\n".join(code_lines)
+        self.assertNotIn("--clear", code)
+        self.assertIn(".venv/bin/python", setup)
+        self.assertRegex(setup, r'if \[ -x \.venv/bin/python \]')
+        venv_lines = [line.strip() for line in code_lines if "uv venv" in line]
+        self.assertTrue(venv_lines, "setup.sh should still be able to create .venv on a fresh checkout")
+        for line in venv_lines:
+            self.assertIn("--allow-existing", line)
+            self.assertNotIn("--clear", line)
+        # The create command must sit in the missing-python branch, not run unconditionally.
+        before, _, after = setup.partition("uv venv")
+        self.assertIn("if [ -x .venv/bin/python ]", before)
+        self.assertIn("else", before)
+        self.assertIn("uv pip install --python .venv/bin/python", setup)
+        self.assertIn("Info.plist", setup)
+        self.assertIn("codesign --force --deep --sign -", setup)
+        self.assertIn("codesign --verify --deep", setup)
+        self.assertIn("download_indic.py", setup)
+
     def test_runtime_modules_do_not_download(self):
         for path in (indic_stt.__file__, stt_engine.__file__, V.__file__):
             src = Path(path).read_text()
